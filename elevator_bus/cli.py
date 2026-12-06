@@ -12,6 +12,7 @@ from elevator_bus import (
     RoundRobinDispatcher,
     SimulationConfig,
     StayIdlePolicy,
+    TimingConfig,
     compute_summary,
     format_summary,
     load_requests_csv,
@@ -19,6 +20,7 @@ from elevator_bus import (
     write_positions_csv,
     write_summary,
 )
+from elevator_bus.io import write_text
 
 DISPATCHERS: dict[str, Callable[[], Dispatcher]] = {
     RoundRobinDispatcher.name: RoundRobinDispatcher,
@@ -168,17 +170,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    rows = load_requests_csv(args.requests_csv)
+    try:
+        config = SimulationConfig(
+            num_floors=args.floors,
+            num_elevators=args.elevators,
+            capacity=args.capacity,
+            timing=TimingConfig(
+                door_open_ticks=args.door_open_ticks,
+                transfer_ticks_per_passenger=args.transfer_ticks,
+                door_close_ticks=args.door_close_ticks,
+            ),
+            starting_floors=tuple(args.starting_floors) if args.starting_floors is not None else None,
+            served_floors=tuple(args.served_floors) if args.served_floors is not None else None,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    try:
+        rows = load_requests_csv(args.requests_csv)
+    except OSError as exc:
+        parser.error(f"cannot read {args.requests_csv}: {exc.strerror}")
+    except UnicodeDecodeError as exc:
+        parser.error(f"cannot read {args.requests_csv}: {exc}")
+
     log = simulate(
         rows,
-        num_floors=args.floors,
-        num_elevators=args.elevators,
-        capacity=args.capacity,
-        door_open_ticks=args.door_open_ticks,
-        transfer_ticks_per_passenger=args.transfer_ticks,
-        door_close_ticks=args.door_close_ticks,
-        starting_floors=args.starting_floors,
-        served_floors=args.served_floors,
+        config=config,
         dispatcher=DISPATCHERS[args.dispatcher](),
         idle_policy=IDLE_POLICIES[args.idle_policy](),
     )
@@ -190,8 +207,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     write_positions_csv(log, positions_path)
     write_summary(summary, summary_path)
     if args.event_log_out is not None:
-        args.event_log_out.parent.mkdir(parents=True, exist_ok=True)
-        args.event_log_out.write_text(log.to_json(indent=2), encoding="utf-8")
+        write_text(args.event_log_out, log.to_json(indent=2))
 
     print(format_summary(summary), end="")
     return 0

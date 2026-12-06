@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from elevator_bus.look import LookState, has_stops_strictly_ahead, resolve_direction
+from elevator_bus.look import LookState, resolve_direction
 from elevator_bus.models import (
     Direction,
     DoorState,
@@ -70,7 +70,8 @@ class _CarState:
     idle_since_tick: int | None = 0
 
     @property
-    def is_idle_eligible(self) -> bool:
+    def accepts_idle_target(self) -> bool:
+        """No pending passengers and not mid-stop (unlike the snapshot's is_idle_eligible)."""
         return (
             not self.onboard
             and not self.waiting
@@ -125,6 +126,10 @@ def _parse_int(value: Any) -> int | None:
     return None
 
 
+def _normalize_id(raw_id: Any) -> str:
+    return str(raw_id).strip() if raw_id is not None else ""
+
+
 def _validate_requests(
     raw_requests: Iterable[Any],
     config: SimulationConfig,
@@ -144,6 +149,10 @@ def _validate_requests(
                 raw_src = row["source"]
                 raw_dest = row["dest"]
             except KeyError as exc:
+                # A structurally rejected row still claims its id (SPEC "Validation").
+                pid = _normalize_id(row.get("id"))
+                if pid:
+                    seen_ids.add(pid)
                 rejected.append(RejectedRow(row, f"missing field {exc}", idx))
                 continue
         elif isinstance(row, (tuple, list)):
@@ -157,7 +166,7 @@ def _validate_requests(
             rejected.append(RejectedRow(row, f"unsupported request type {type(row).__name__}", idx))
             continue
 
-        pid = str(raw_id).strip() if raw_id is not None else ""
+        pid = _normalize_id(raw_id)
         is_duplicate = bool(pid) and pid in seen_ids
         if pid:
             seen_ids.add(pid)
@@ -234,6 +243,21 @@ def _record_missed_pickups(
         )
 
 
+def _system_snapshot(
+    cars: Sequence[_CarState],
+    config: SimulationConfig,
+    revealed: tuple[Request, ...],
+    tick: int,
+) -> SystemSnapshot:
+    return SystemSnapshot(
+        tick=tick,
+        num_floors=config.num_floors,
+        timing=config.timing,
+        elevators=tuple(c.to_snapshot() for c in cars),
+        revealed_requests=revealed,
+    )
+
+
 def _advance_cars(cars: Sequence[_CarState], num_floors: int, tick: int) -> None:
     """Step 1: Advance MOVING / REPOSITIONING elevators and in-progress door timers."""
     for car in cars:
@@ -247,12 +271,11 @@ def _advance_cars(cars: Sequence[_CarState], num_floors: int, tick: int) -> None
                     f"Elevator {car.id} moved out of bounds to floor {car.floor} at tick {tick}"
                 )
         elif car.door_state is DoorState.REPOSITIONING:
-            if car.idle_target is None or car.idle_target == car.floor:
+            # REPOSITIONING always carries an idle_target != floor; set_idle clears both.
+            assert car.idle_target is not None
+            car.floor += 1 if car.idle_target > car.floor else -1
+            if car.floor == car.idle_target:
                 car.set_idle()
-            else:
-                car.floor += 1 if car.idle_target > car.floor else -1
-                if car.floor == car.idle_target:
-                    car.set_idle()
         elif car.door_state.is_door_phase and car.phase_ticks_remaining > 0:
             car.phase_ticks_remaining -= 1
 
@@ -277,14 +300,7 @@ def _assign_revealed_requests(
                 dest=req.dest,
             )
         )
-        snapshot = SystemSnapshot(
-            tick=tick,
-            num_floors=config.num_floors,
-            timing=config.timing,
-            elevators=tuple(c.to_snapshot() for c in cars),
-            revealed_requests=revealed,
-        )
-        eid = dispatcher.assign(req, snapshot)
+        eid = dispatcher.assign(req, _system_snapshot(cars, config, revealed, tick))
         if (
             not isinstance(eid, int)
             or isinstance(eid, bool)
@@ -326,8 +342,6 @@ def _assign_revealed_requests(
         target_car.idle_since_tick = None
         if target_car.door_state is DoorState.REPOSITIONING:
             target_car.set_idle()
-        elif target_car.idle_target is not None:
-            target_car.idle_target = None
 
 
 def _maybe_begin_stop(
@@ -418,8 +432,6 @@ def _advance_door_phases(
                         floor=car.floor,
                     )
                 )
-            if car.direction is Direction.IDLE and car.waiting:
-                car.direction = resolve_direction(car.look_state())
             eligible = [
                 p
                 for p in car.waiting
@@ -437,7 +449,13 @@ def _advance_door_phases(
         elif car.door_state is DoorState.CLOSING:
             car.door_state = DoorState.IDLE
             car.active_passenger = None
-            break
+            if car.direction is not Direction.IDLE:
+                # Mid-sweep: the car departs, and anyone who arrived during
+                # CLOSING waits for the next sweep.
+                break
+            # The car closed with nothing pending, so it is idle: a passenger
+            # assigned at its floor while it closed opens the doors this tick.
+            _maybe_begin_stop(car, timing, tick, events)
 
     return completed
 
@@ -468,33 +486,23 @@ def _resolve_movement_and_idle(
         if car.door_state not in (DoorState.IDLE, DoorState.MOVING):
             continue
         if car.onboard or car.waiting:
+            # Step 3 already opened for any work at this floor, so what is left
+            # lies strictly ahead in the resolved direction.
             car.direction = resolve_direction(car.look_state())
-            if has_stops_strictly_ahead(car.look_state()):
-                car.door_state = DoorState.MOVING
-            else:
-                # Edge case: car finished CLOSING with a waiter at its current
-                # floor and no stops elsewhere; stay IDLE to open next tick.
-                car.door_state = DoorState.IDLE
+            car.door_state = DoorState.MOVING
         else:
             car.set_idle()
             if car.idle_since_tick is None:
                 car.idle_since_tick = tick
 
-    idle_snapshot = SystemSnapshot(
-        tick=tick,
-        num_floors=config.num_floors,
-        timing=config.timing,
-        elevators=tuple(c.to_snapshot() for c in cars),
-        revealed_requests=revealed,
-    )
-    idle_targets = idle_policy.choose_targets(idle_snapshot)
+    idle_targets = idle_policy.choose_targets(_system_snapshot(cars, config, revealed, tick))
     for eid, target in idle_targets.items():
         if not (0 <= eid < config.num_elevators):
             raise ValueError(
                 f"IdlePolicy {idle_policy.name!r} returned invalid elevator id {eid!r}"
             )
         car = cars[eid]
-        if not car.is_idle_eligible:
+        if not car.accepts_idle_target:
             continue
         if target is None or target == car.floor:
             car.set_idle()

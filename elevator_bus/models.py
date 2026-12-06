@@ -224,6 +224,8 @@ class ElevatorSnapshot:
 
     @property
     def is_idle_eligible(self) -> bool:
+        """No onboard or waiting passengers. Ignores door state: the engine only
+        applies an idle target to a car that is IDLE or REPOSITIONING."""
         return not self.onboard and not self.waiting
 
     def serves(self, source: int, dest: int) -> bool:

@@ -15,7 +15,7 @@ from elevator_bus.models import DoorState, EventLog, EventType, RejectedRow
 def load_requests_csv(path: str | Path) -> list[dict[str, Any]]:
     """Read a CSV (`time,id,source,dest` with header) into raw row dicts for validation."""
     rows: list[dict[str, Any]] = []
-    with Path(path).open("r", encoding="utf-8", newline="") as f:
+    with Path(path).open("r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         if reader.fieldnames is None:
             return rows
@@ -31,21 +31,24 @@ def load_requests_csv(path: str | Path) -> list[dict[str, Any]]:
 
 
 def format_positions_csv(event_log: EventLog) -> str:
-    """Render the elevator positions log as a CSV string (one row per tick from 0)."""
+    """Render the positions CSV: one row per tick from 0, one floor column per elevator."""
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
-    num_elevators = event_log.config.num_elevators
-    writer.writerow(["tick", *[f"elevator_{i}" for i in range(num_elevators)]])
     for snap in event_log.ticks:
-        writer.writerow([snap.tick, *[e.floor for e in snap.elevators]])
+        writer.writerow([e.floor for e in snap.elevators])
     return buf.getvalue()
+
+
+def write_text(path: str | Path, text: str) -> None:
+    """Write UTF-8 `text` to `path`, creating parent directories as needed."""
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding="utf-8")
 
 
 def write_positions_csv(event_log: EventLog, path: str | Path) -> None:
     """Write the elevator positions CSV to `path`."""
-    dest = Path(path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(format_positions_csv(event_log), encoding="utf-8")
+    write_text(path, format_positions_csv(event_log))
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +219,4 @@ def format_summary(stats: SummaryStats) -> str:
 
 def write_summary(stats: SummaryStats, path: str | Path) -> None:
     """Write formatted summary statistics to `path`."""
-    dest = Path(path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(format_summary(stats), encoding="utf-8")
+    write_text(path, format_summary(stats))

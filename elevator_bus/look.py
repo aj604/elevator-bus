@@ -33,38 +33,23 @@ class LookState:
     waiting: Sequence[_HasTrip]
 
 
-def has_work_in_direction(state: LookState, direction: Direction | None = None) -> bool:
+def has_work_in_direction(state: LookState, direction: Direction) -> bool:
     """Return True if any onboard drop-off or waiting pickup lies in `direction`
     (including same-direction waiters at `state.floor`)."""
-    d = state.direction if direction is None else direction
     floor = state.floor
-    if d is Direction.UP:
+    if direction is Direction.UP:
         if any(p.dest > floor for p in state.onboard):
             return True
         return any(
             p.source > floor or (p.source == floor and p.dest > floor)
             for p in state.waiting
         )
-    if d is Direction.DOWN:
+    if direction is Direction.DOWN:
         if any(p.dest < floor for p in state.onboard):
             return True
         return any(
             p.source < floor or (p.source == floor and p.dest < floor)
             for p in state.waiting
-        )
-    return False
-
-
-def has_stops_strictly_ahead(state: LookState) -> bool:
-    """Return True if any onboard drop-off or waiting pickup lies strictly ahead."""
-    floor = state.floor
-    if state.direction is Direction.UP:
-        return any(p.dest > floor for p in state.onboard) or any(
-            p.source > floor for p in state.waiting
-        )
-    if state.direction is Direction.DOWN:
-        return any(p.dest < floor for p in state.onboard) or any(
-            p.source < floor for p in state.waiting
         )
     return False
 

@@ -271,13 +271,49 @@ def test_late_arrival_during_boarding_vs_closing() -> None:
     boards_miss = {
         e.passenger_id: e.tick for e in log_miss.events if e.event_type is EventType.BOARDED
     }
-    assert boards_miss["p1"] == 2
-    assert boards_miss["p3"] > 10
+    assert boards_miss == {"p1": 2, "p3": 16}
+
+
+def test_idle_car_reopens_for_request_on_the_tick_closing_finishes() -> None:
+    """A car that closes with nothing pending is idle: it serves a passenger
+    assigned at its floor on that tick, never later than one requested after."""
+
+    def ticks(requests: list[tuple[int, str, int, int]], **timing: int) -> dict[str, tuple[int, int]]:
+        log = simulate(requests, num_floors=5, num_elevators=1, **timing)
+        assert_log_invariants(log)
+        boarded = {e.passenger_id: e.tick for e in log.events if e.event_type is EventType.BOARDED}
+        alighted = {e.passenger_id: e.tick for e in log.events if e.event_type is EventType.ALIGHTED}
+        return {pid: (boarded[pid], alighted[pid]) for pid in boarded}
+
+    # "a" alights at floor 2 on tick 6 and CLOSING runs [6,7).
+    # "b" requests at floor 2 on tick 7: OPENING [7,8), BOARDING [8,9).
+    assert ticks([(0, "a", 1, 2), (7, "b", 2, 3)]) == {"a": (2, 6), "b": (9, 13)}
+    # One tick later the car is already IDLE and everything shifts by one.
+    assert ticks([(0, "a", 1, 2), (8, "b", 2, 3)]) == {"a": (2, 6), "b": (10, 14)}
+
+    # Work elsewhere revealed on the same tick must not pull the car away from "b".
+    assert ticks([(0, "a", 1, 2), (7, "b", 2, 3), (7, "c", 4, 5)]) == {
+        "a": (2, 6),
+        "b": (9, 13),
+        "c": (17, 21),
+    }
+
+    # door_close_ticks=2: CLOSING runs [7,9) and "b" arrives mid-CLOSING at tick 8.
+    # The car reopens on tick 9: OPENING [9,10), BOARDING [10,11).
+    assert ticks([(0, "a", 1, 2), (8, "b", 2, 3)], door_close_ticks=2) == {
+        "a": (2, 7),
+        "b": (11, 16),
+    }
 
 
 def test_fifo_hall_boarding_and_missed_pickup_preserves_queue() -> None:
     # Capacity=1: p1 and p2 request at t=0 (1->3). p1 boards, p2 gets missed_pickup.
     # p3 requests at t=2 (1->3). When car returns to 1, p2 must board before p3.
+    # Trace (1/1/1 dwell): OPENING [0,1), BOARDING p1 [1,2). p3 is assigned in Step 2
+    # of t=2, before p1's boarding completes in Step 3, so at t=2 p1 boards and the
+    # full car misses p2 and p3. Car: 2@4, 3@5 (alight p1 @7), back 2@9, 1@10,
+    # OPENING [10,11), BOARDING p2 [11,12): p2 boards @12, car full again -> p3 missed @12.
+    # p2 alights @17, car back at 1 @20, p3 boards @22.
     log = simulate(
         [(0, "p1", 1, 3), (0, "p2", 1, 3), (2, "p3", 1, 3)],
         num_floors=5,
@@ -285,11 +321,14 @@ def test_fifo_hall_boarding_and_missed_pickup_preserves_queue() -> None:
         capacity=1,
     )
     assert_log_invariants(log)
-    board_order = [e.passenger_id for e in log.events if e.event_type is EventType.BOARDED]
-    assert board_order == ["p1", "p2", "p3"]
-    missed = [e for e in log.events if e.event_type is EventType.MISSED_PICKUP]
-    assert len(missed) >= 1
-    assert missed[0].passenger_id == "p2"
+    boards = [(e.passenger_id, e.tick) for e in log.events if e.event_type is EventType.BOARDED]
+    assert boards == [("p1", 2), ("p2", 12), ("p3", 22)]
+    missed = [
+        (e.tick, e.passenger_id, e.elevator_id, e.floor)
+        for e in log.events
+        if e.event_type is EventType.MISSED_PICKUP
+    ]
+    assert missed == [(2, "p2", 0, 1), (2, "p3", 0, 1), (12, "p3", 0, 1)]
 
 
 def test_full_car_bypasses_without_opening_doors() -> None:
@@ -391,6 +430,86 @@ def test_idle_initial_direction_shorter_excursion_on_tie() -> None:
     assert_log_invariants(log)
     board_order = [e.passenger_id for e in log.events if e.event_type is EventType.BOARDED]
     assert board_order == ["near", "far"]
+
+
+def test_idle_initial_direction_full_tie_goes_up() -> None:
+    # Idle car at floor 5, both requests at t=0 (DOWN listed first, so input order
+    # cannot explain the result). Excursions: up 8-5=3, down 5-min(5,2)=3 -> tie -> UP.
+    # Trace (1/1/1 dwell): OPENING [0,1), BOARDING [1,2) -> "up" boards @2; CLOSING [2,3);
+    # 6@4, 7@5, 8@6, alight "up" @8; reverse, 7@10, 6@11, 5@12, "down" boards @14;
+    # 4@16, 3@17, 2@18, alight "down" @20.
+    log = simulate(
+        [(0, "down", 5, 2), (0, "up", 5, 8)],
+        num_floors=10,
+        num_elevators=1,
+        starting_floors=[5],
+    )
+    assert_log_invariants(log)
+    assert log.ticks[0].elevators[0].direction is Direction.UP
+    assert _board_alight_ticks(log) == {"up": (2, 8), "down": (14, 20)}
+
+
+def _board_alight_ticks(log: EventLog) -> dict[str, tuple[int, int]]:
+    boarded = {e.passenger_id: e.tick for e in log.events if e.event_type is EventType.BOARDED}
+    alighted = {e.passenger_id: e.tick for e in log.events if e.event_type is EventType.ALIGHTED}
+    return {pid: (boarded[pid], alighted[pid]) for pid in boarded}
+
+
+def _zero_dwell(requests: list[tuple[int, str, int, int]], **kwargs: object) -> EventLog:
+    log = simulate(
+        requests,
+        num_floors=5,
+        num_elevators=1,
+        door_open_ticks=0,
+        transfer_ticks_per_passenger=0,
+        door_close_ticks=0,
+        **kwargs,  # type: ignore[arg-type]
+    )
+    assert_log_invariants(log)
+    return log
+
+
+def test_zero_dwell_request_while_car_stopped_at_floor() -> None:
+    # p1 boards @0, car 2@1, 3@2. p2 requests 3->5 @2: Step 2 assigns p2 before
+    # Step 3 processes the stop, so p1 alights and p2 boards on the same tick 2.
+    # Car 4@3, 5@4 -> p2 alights @4 (wait 0, travel 2).
+    log = _zero_dwell([(0, "p1", 1, 3), (2, "p2", 3, 5)])
+    assert _board_alight_ticks(log) == {"p1": (0, 2), "p2": (2, 4)}
+
+
+def test_zero_dwell_request_at_floor_vs_after_car_passes() -> None:
+    # p1 1->4 boards @0. Car reaches floor 2 @1.
+    # p2 requests 2->4 @1: car stops at 2 on that tick, p2 boards @1; both alight @3.
+    log_same = _zero_dwell([(0, "p1", 1, 4), (1, "p2", 2, 4)])
+    assert _board_alight_ticks(log_same) == {"p1": (0, 3), "p2": (1, 3)}
+
+    # p2 requests @2, the car is already at 3: it finishes the UP sweep (p1 alights 4@3),
+    # reverses, 3@4, 2@5 (reverses to UP, p2 boards @5), 3@6, 4@7 -> p2 alights @7.
+    log_late = _zero_dwell([(0, "p1", 1, 4), (2, "p2", 2, 4)])
+    assert _board_alight_ticks(log_late) == {"p1": (0, 3), "p2": (5, 7)}
+
+
+def test_zero_dwell_idle_car_assigned_at_its_floor() -> None:
+    # Car idles at 3 on ticks 0-1. p requests 3->1 @2: boards @2, 2@3, 1@4 -> alights @4.
+    log = _zero_dwell([(2, "p", 3, 1)], starting_floors=[3])
+    assert [s.elevators[0].floor for s in log.ticks] == [3, 3, 3, 2, 1]
+    assert _board_alight_ticks(log) == {"p": (2, 4)}
+
+
+def test_structurally_rejected_row_still_claims_its_id() -> None:
+    # Row 0 lacks "dest" (rejected), so row 1 reuses id "x" and is rejected as a duplicate.
+    log = simulate(
+        [{"time": 0, "id": "x", "source": 1}, (1, "x", 1, 2), (0, "y", 1, 2)],
+        num_floors=5,
+        num_elevators=1,
+    )
+    assert_log_invariants(log)
+    assert [(r.row_index, r.reason) for r in log.rejected] == [
+        (0, "missing field 'dest'"),
+        (1, "duplicate passenger id 'x'"),
+    ]
+    requested = [e.passenger_id for e in log.events if e.event_type is EventType.REQUESTED]
+    assert requested == ["y"]
 
 
 def test_empty_gaps_never_terminate_early() -> None:
@@ -664,17 +783,16 @@ def test_seam2_positions_csv_from_fixed_event_log() -> None:
     log = _build_fixed_event_log()
     lines = format_positions_csv(log).strip().splitlines()
     assert lines == [
-        "tick,elevator_0,elevator_1",
-        "0,1,1",
-        "1,1,1",
-        "2,2,2",
-        "3,3,3",
-        "4,4,3",
-        "5,5,4",
-        "6,5,5",
-        "7,4,5",
-        "8,4,5",
-        "9,4,5",
+        "1,1",
+        "1,1",
+        "2,2",
+        "3,3",
+        "4,3",
+        "5,4",
+        "5,5",
+        "4,5",
+        "4,5",
+        "4,5",
     ]
 
 
@@ -780,8 +898,7 @@ def test_cli_prints_summary_and_writes_outputs(
     positions_file = out_dir / "positions.csv"
     assert summary_file.read_text(encoding="utf-8") == captured
     pos_lines = positions_file.read_text(encoding="utf-8").strip().splitlines()
-    assert pos_lines[0] == "tick,elevator_0,elevator_1"
-    assert pos_lines[1] == "0,1,1"
+    assert pos_lines[0] == "1,1"
 
 
 def test_cli_module_invocation_subprocess(tmp_path: Path) -> None:

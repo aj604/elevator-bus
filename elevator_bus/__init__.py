@@ -42,6 +42,10 @@ from elevator_bus.strategies import (
 )
 
 
+def _given(**kwargs: Any) -> dict[str, Any]:
+    return {k: v for k, v in kwargs.items() if v is not None}
+
+
 def simulate(
     requests: Iterable[Any],
     *,
@@ -59,53 +63,35 @@ def simulate(
     config: SimulationConfig | None = None,
 ) -> EventLog:
     """Run an elevator simulation on a plain list of requests with sensible defaults."""
-    config_overrides = {
-        "num_floors": num_floors,
-        "num_elevators": num_elevators,
-        "capacity": capacity,
-        "door_open_ticks": door_open_ticks,
-        "transfer_ticks_per_passenger": transfer_ticks_per_passenger,
-        "door_close_ticks": door_close_ticks,
-        "starting_floors": starting_floors,
-        "served_floors": served_floors,
-        "idle_prior_weights": idle_prior_weights,
-    }
-    provided_overrides = [k for k, v in config_overrides.items() if v is not None]
+    # Unset (None) parameters are dropped so the dataclass defaults apply.
+    timing_kwargs = _given(
+        door_open_ticks=door_open_ticks,
+        transfer_ticks_per_passenger=transfer_ticks_per_passenger,
+        door_close_ticks=door_close_ticks,
+    )
+    config_kwargs = _given(
+        num_floors=num_floors,
+        num_elevators=num_elevators,
+        capacity=capacity,
+        starting_floors=None if starting_floors is None else tuple(starting_floors),
+        served_floors=(
+            None if served_floors is None else tuple(frozenset(fs) for fs in served_floors)
+        ),
+        idle_prior_weights=idle_prior_weights,
+    )
 
     if config is not None:
-        if provided_overrides:
-            joined = ", ".join(provided_overrides)
+        if timing_kwargs or config_kwargs:
+            joined = ", ".join([*config_kwargs, *timing_kwargs])
             raise ValueError(
                 f"Cannot pass both 'config' and individual configuration parameters: {joined}"
             )
-        resolved_config = config
     else:
-        timing_kwargs: dict[str, int] = {}
-        if door_open_ticks is not None:
-            timing_kwargs["door_open_ticks"] = door_open_ticks
-        if transfer_ticks_per_passenger is not None:
-            timing_kwargs["transfer_ticks_per_passenger"] = transfer_ticks_per_passenger
-        if door_close_ticks is not None:
-            timing_kwargs["door_close_ticks"] = door_close_ticks
-
-        cfg_kwargs: dict[str, Any] = {"timing": TimingConfig(**timing_kwargs)}
-        if num_floors is not None:
-            cfg_kwargs["num_floors"] = num_floors
-        if num_elevators is not None:
-            cfg_kwargs["num_elevators"] = num_elevators
-        if capacity is not None:
-            cfg_kwargs["capacity"] = capacity
-        if starting_floors is not None:
-            cfg_kwargs["starting_floors"] = tuple(starting_floors)
-        if served_floors is not None:
-            cfg_kwargs["served_floors"] = tuple(frozenset(fs) for fs in served_floors)
-        if idle_prior_weights is not None:
-            cfg_kwargs["idle_prior_weights"] = idle_prior_weights
-        resolved_config = SimulationConfig(**cfg_kwargs)
+        config = SimulationConfig(timing=TimingConfig(**timing_kwargs), **config_kwargs)
 
     return run_simulation(
         requests,
-        config=resolved_config,
+        config=config,
         dispatcher=dispatcher if dispatcher is not None else RoundRobinDispatcher(),
         idle_policy=idle_policy if idle_policy is not None else StayIdlePolicy(),
     )
