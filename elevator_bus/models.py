@@ -20,6 +20,14 @@ class Direction(Enum):
             return Direction.UP
         return Direction.IDLE
 
+    @staticmethod
+    def from_floors(source: int, dest: int) -> Direction:
+        if dest > source:
+            return Direction.UP
+        if dest < source:
+            return Direction.DOWN
+        return Direction.IDLE
+
 
 class DoorState(Enum):
     IDLE = "IDLE"
@@ -29,6 +37,33 @@ class DoorState(Enum):
     ALIGHTING = "ALIGHTING"
     BOARDING = "BOARDING"
     CLOSING = "CLOSING"
+
+    @property
+    def is_door_phase(self) -> bool:
+        return self in _ACTIVE_DOOR_STATES
+
+
+_ACTIVE_DOOR_STATES = frozenset(
+    {
+        DoorState.OPENING,
+        DoorState.ALIGHTING,
+        DoorState.BOARDING,
+        DoorState.CLOSING,
+    }
+)
+
+
+class EventType(Enum):
+    REQUESTED = "requested"
+    ASSIGNED = "assigned"
+    BOARDED = "boarded"
+    ALIGHTED = "alighted"
+    MISSED_PICKUP = "missed_pickup"
+
+
+def serves_trip(served_floors: frozenset[int], source: int, dest: int) -> bool:
+    """Return True if `served_floors` includes both `source` and `dest`."""
+    return source in served_floors and dest in served_floors
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,11 +92,7 @@ class Request:
 
     @property
     def direction(self) -> Direction:
-        if self.dest > self.source:
-            return Direction.UP
-        if self.dest < self.source:
-            return Direction.DOWN
-        return Direction.IDLE
+        return Direction.from_floors(self.source, self.dest)
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,14 +103,13 @@ class SimulationConfig:
     timing: TimingConfig = field(default_factory=TimingConfig)
     starting_floors: tuple[int, ...] | None = None
     served_floors: tuple[frozenset[int], ...] | None = None
-    idle_prior_weights: dict[int, float] | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.num_floors, int) or self.num_floors < 2:
+        if not isinstance(self.num_floors, int) or isinstance(self.num_floors, bool) or self.num_floors < 2:
             raise ValueError(f"num_floors must be >= 2, got {self.num_floors!r}")
-        if not isinstance(self.num_elevators, int) or self.num_elevators < 1:
+        if not isinstance(self.num_elevators, int) or isinstance(self.num_elevators, bool) or self.num_elevators < 1:
             raise ValueError(f"num_elevators must be >= 1, got {self.num_elevators!r}")
-        if not isinstance(self.capacity, int) or self.capacity < 1:
+        if not isinstance(self.capacity, int) or isinstance(self.capacity, bool) or self.capacity < 1:
             raise ValueError(f"capacity must be >= 1, got {self.capacity!r}")
 
         if self.starting_floors is not None:
@@ -89,7 +119,7 @@ class SimulationConfig:
                     f"must equal num_elevators ({self.num_elevators})"
                 )
             for idx, fl in enumerate(self.starting_floors):
-                if not isinstance(fl, int) or fl < 1 or fl > self.num_floors:
+                if not isinstance(fl, int) or isinstance(fl, bool) or fl < 1 or fl > self.num_floors:
                     raise ValueError(
                         f"starting_floors[{idx}]={fl!r} out of range 1..{self.num_floors}"
                     )
@@ -104,7 +134,7 @@ class SimulationConfig:
                 if not floors:
                     raise ValueError(f"served_floors[{idx}] cannot be empty")
                 for fl in floors:
-                    if not isinstance(fl, int) or fl < 1 or fl > self.num_floors:
+                    if not isinstance(fl, int) or isinstance(fl, bool) or fl < 1 or fl > self.num_floors:
                         raise ValueError(
                             f"served_floors[{idx}] contains out-of-range floor {fl!r}"
                         )
@@ -130,9 +160,6 @@ class SimulationConfig:
             "door_close_ticks": self.timing.door_close_ticks,
             "starting_floors": list(self.resolved_starting_floors()),
             "served_floors": [sorted(fs) for fs in self.resolved_served_floors()],
-            "idle_prior_weights": (
-                dict(self.idle_prior_weights) if self.idle_prior_weights is not None else None
-            ),
         }
 
 
@@ -146,11 +173,7 @@ class PassengerSnapshot:
 
     @property
     def direction(self) -> Direction:
-        if self.dest > self.source:
-            return Direction.UP
-        if self.dest < self.source:
-            return Direction.DOWN
-        return Direction.IDLE
+        return Direction.from_floors(self.source, self.dest)
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +197,9 @@ class ElevatorSnapshot:
     @property
     def is_idle_eligible(self) -> bool:
         return not self.onboard and not self.waiting
+
+    def serves(self, source: int, dest: int) -> bool:
+        return serves_trip(self.served_floors, source, dest)
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,7 +244,7 @@ class TickSnapshot:
 @dataclass(frozen=True, slots=True)
 class PassengerEvent:
     tick: int
-    event_type: str  # "requested", "assigned", "boarded", "alighted", "missed_pickup"
+    event_type: EventType
     passenger_id: str
     elevator_id: int | None = None
     floor: int | None = None
@@ -228,7 +254,7 @@ class PassengerEvent:
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
             "tick": self.tick,
-            "event_type": self.event_type,
+            "event_type": self.event_type.value,
             "passenger_id": self.passenger_id,
         }
         if self.elevator_id is not None:

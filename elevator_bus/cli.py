@@ -1,0 +1,197 @@
+"""Command-line entry point for running a single elevator simulation."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+from elevator_bus import (
+    Dispatcher,
+    IdlePolicy,
+    RoundRobinDispatcher,
+    SimulationConfig,
+    StayIdlePolicy,
+    compute_summary,
+    format_summary,
+    load_requests_csv,
+    simulate,
+    write_positions_csv,
+    write_summary,
+)
+
+DISPATCHERS: dict[str, Callable[[], Dispatcher]] = {
+    RoundRobinDispatcher.name: RoundRobinDispatcher,
+}
+
+IDLE_POLICIES: dict[str, Callable[[], IdlePolicy]] = {
+    StayIdlePolicy.name: StayIdlePolicy,
+}
+
+
+def _parse_int_list(raw: str) -> list[int]:
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise argparse.ArgumentTypeError("expected a comma-separated list of integers")
+    try:
+        return [int(p) for p in parts]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer list {raw!r}") from exc
+
+
+def _parse_served_floors(raw: str) -> list[frozenset[int]]:
+    """Parse semicolon-separated floor sets per elevator, e.g. '1-5;1,6-10'."""
+    groups = [g.strip() for g in raw.split(";")]
+    if not groups or any(not g for g in groups):
+        raise argparse.ArgumentTypeError(f"invalid served-floors spec {raw!r}")
+    result: list[frozenset[int]] = []
+    for group in groups:
+        floors: set[int] = set()
+        for token in group.split(","):
+            tok = token.strip()
+            if "-" in tok:
+                lo_s, hi_s = tok.split("-", 1)
+                try:
+                    lo, hi = int(lo_s), int(hi_s)
+                except ValueError as exc:
+                    raise argparse.ArgumentTypeError(f"invalid floor range {tok!r}") from exc
+                if lo > hi:
+                    raise argparse.ArgumentTypeError(f"descending floor range {tok!r}")
+                floors.update(range(lo, hi + 1))
+            else:
+                try:
+                    floors.add(int(tok))
+                except ValueError as exc:
+                    raise argparse.ArgumentTypeError(f"invalid floor {tok!r}") from exc
+        result.append(frozenset(floors))
+    return result
+
+
+def build_parser() -> argparse.ArgumentParser:
+    defaults = SimulationConfig()
+    parser = argparse.ArgumentParser(
+        prog="python -m elevator_bus",
+        description="Run a discrete-time destination-dispatch elevator simulation on a requests CSV.",
+    )
+    parser.add_argument("requests_csv", type=Path, help="Path to requests CSV (time,id,source,dest)")
+    parser.add_argument(
+        "--floors",
+        type=int,
+        default=defaults.num_floors,
+        help=f"Number of floors (default: {defaults.num_floors})",
+    )
+    parser.add_argument(
+        "--elevators",
+        type=int,
+        default=defaults.num_elevators,
+        help=f"Number of elevators (default: {defaults.num_elevators})",
+    )
+    parser.add_argument(
+        "--capacity",
+        type=int,
+        default=defaults.capacity,
+        help=f"Elevator passenger capacity (default: {defaults.capacity})",
+    )
+    parser.add_argument(
+        "--door-open-ticks",
+        type=int,
+        default=defaults.timing.door_open_ticks,
+        help=f"Door opening ticks per stop (default: {defaults.timing.door_open_ticks})",
+    )
+    parser.add_argument(
+        "--transfer-ticks",
+        type=int,
+        default=defaults.timing.transfer_ticks_per_passenger,
+        help=(
+            "Boarding/alighting ticks per passenger "
+            f"(default: {defaults.timing.transfer_ticks_per_passenger})"
+        ),
+    )
+    parser.add_argument(
+        "--door-close-ticks",
+        type=int,
+        default=defaults.timing.door_close_ticks,
+        help=f"Door closing ticks per stop (default: {defaults.timing.door_close_ticks})",
+    )
+    parser.add_argument(
+        "--starting-floors",
+        type=_parse_int_list,
+        default=None,
+        help="Comma-separated starting floors per elevator, e.g. 1,1",
+    )
+    parser.add_argument(
+        "--served-floors",
+        type=_parse_served_floors,
+        default=None,
+        help="Semicolon-separated served floor sets per elevator, e.g. '1-5;1,6-10'",
+    )
+    parser.add_argument(
+        "--dispatcher",
+        choices=sorted(DISPATCHERS),
+        default=RoundRobinDispatcher.name,
+        help=f"Dispatcher strategy (default: {RoundRobinDispatcher.name})",
+    )
+    parser.add_argument(
+        "--idle-policy",
+        choices=sorted(IDLE_POLICIES),
+        default=StayIdlePolicy.name,
+        help=f"Idle staging policy (default: {StayIdlePolicy.name})",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("."),
+        help="Directory for positions.csv and summary.txt (default: current directory)",
+    )
+    parser.add_argument(
+        "--positions-out",
+        type=Path,
+        default=None,
+        help="Explicit output path for elevator positions CSV (overrides --output-dir)",
+    )
+    parser.add_argument(
+        "--summary-out",
+        type=Path,
+        default=None,
+        help="Explicit output path for summary report (overrides --output-dir)",
+    )
+    parser.add_argument(
+        "--event-log-out",
+        type=Path,
+        default=None,
+        help="Optional output path to write the full EventLog JSON",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    rows = load_requests_csv(args.requests_csv)
+    log = simulate(
+        rows,
+        num_floors=args.floors,
+        num_elevators=args.elevators,
+        capacity=args.capacity,
+        door_open_ticks=args.door_open_ticks,
+        transfer_ticks_per_passenger=args.transfer_ticks,
+        door_close_ticks=args.door_close_ticks,
+        starting_floors=args.starting_floors,
+        served_floors=args.served_floors,
+        dispatcher=DISPATCHERS[args.dispatcher](),
+        idle_policy=IDLE_POLICIES[args.idle_policy](),
+    )
+    summary = compute_summary(log)
+
+    positions_path = args.positions_out or (args.output_dir / "positions.csv")
+    summary_path = args.summary_out or (args.output_dir / "summary.txt")
+
+    write_positions_csv(log, positions_path)
+    write_summary(summary, summary_path)
+    if args.event_log_out is not None:
+        args.event_log_out.parent.mkdir(parents=True, exist_ok=True)
+        args.event_log_out.write_text(log.to_json(indent=2), encoding="utf-8")
+
+    print(format_summary(summary), end="")
+    return 0

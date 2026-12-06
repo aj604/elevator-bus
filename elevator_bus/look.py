@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Protocol
 
 from elevator_bus.models import Direction
@@ -22,45 +23,48 @@ class _HasTrip(Protocol):
     def direction(self) -> Direction: ...
 
 
-def has_work_in_direction(
-    floor: int,
-    direction: Direction,
-    onboard: Sequence[_HasTrip],
-    waiting: Sequence[_HasTrip],
-) -> bool:
+@dataclass(frozen=True, slots=True)
+class LookState:
+    """Minimal immutable view of a car's floor, direction, and pending trips for LOOK."""
+
+    floor: int
+    direction: Direction
+    onboard: Sequence[_HasTrip]
+    waiting: Sequence[_HasTrip]
+
+
+def has_work_in_direction(state: LookState, direction: Direction | None = None) -> bool:
     """Return True if any onboard drop-off or waiting pickup lies in `direction`
-    (including same-direction waiters at the current `floor`)."""
-    if direction is Direction.UP:
-        if any(p.dest > floor for p in onboard):
+    (including same-direction waiters at `state.floor`)."""
+    d = state.direction if direction is None else direction
+    floor = state.floor
+    if d is Direction.UP:
+        if any(p.dest > floor for p in state.onboard):
             return True
         return any(
             p.source > floor or (p.source == floor and p.dest > floor)
-            for p in waiting
+            for p in state.waiting
         )
-    if direction is Direction.DOWN:
-        if any(p.dest < floor for p in onboard):
+    if d is Direction.DOWN:
+        if any(p.dest < floor for p in state.onboard):
             return True
         return any(
             p.source < floor or (p.source == floor and p.dest < floor)
-            for p in waiting
+            for p in state.waiting
         )
     return False
 
 
-def has_stops_strictly_ahead(
-    floor: int,
-    direction: Direction,
-    onboard: Sequence[_HasTrip],
-    waiting: Sequence[_HasTrip],
-) -> bool:
+def has_stops_strictly_ahead(state: LookState) -> bool:
     """Return True if any onboard drop-off or waiting pickup lies strictly ahead."""
-    if direction is Direction.UP:
-        return any(p.dest > floor for p in onboard) or any(
-            p.source > floor for p in waiting
+    floor = state.floor
+    if state.direction is Direction.UP:
+        return any(p.dest > floor for p in state.onboard) or any(
+            p.source > floor for p in state.waiting
         )
-    if direction is Direction.DOWN:
-        return any(p.dest < floor for p in onboard) or any(
-            p.source < floor for p in waiting
+    if state.direction is Direction.DOWN:
+        return any(p.dest < floor for p in state.onboard) or any(
+            p.source < floor for p in state.waiting
         )
     return False
 
@@ -101,32 +105,27 @@ def choose_idle_direction(floor: int, waiting: Sequence[_HasTrip]) -> Direction:
     return Direction.UP
 
 
-def resolve_direction(
-    floor: int,
-    current_dir: Direction,
-    onboard: Sequence[_HasTrip],
-    waiting: Sequence[_HasTrip],
-) -> Direction:
-    """Compute the LOOK sweep direction for an elevator at `floor`."""
-    if not onboard and not waiting:
+def resolve_direction(state: LookState) -> Direction:
+    """Compute the LOOK sweep direction for an elevator described by `state`."""
+    if not state.onboard and not state.waiting:
         return Direction.IDLE
 
-    if current_dir is Direction.IDLE:
-        if onboard:
-            has_up = any(p.dest > floor for p in onboard)
-            has_down = any(p.dest < floor for p in onboard)
+    if state.direction is Direction.IDLE:
+        if state.onboard:
+            has_up = any(p.dest > state.floor for p in state.onboard)
+            has_down = any(p.dest < state.floor for p in state.onboard)
             if has_up and not has_down:
                 return Direction.UP
             if has_down and not has_up:
                 return Direction.DOWN
             return Direction.UP
-        return choose_idle_direction(floor, waiting)
+        return choose_idle_direction(state.floor, state.waiting)
 
-    if has_work_in_direction(floor, current_dir, onboard, waiting):
-        return current_dir
+    if has_work_in_direction(state, state.direction):
+        return state.direction
 
-    opp = current_dir.opposite()
-    if has_work_in_direction(floor, opp, onboard, waiting):
+    opp = state.direction.opposite()
+    if has_work_in_direction(state, opp):
         return opp
 
     return Direction.IDLE

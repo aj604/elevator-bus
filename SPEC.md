@@ -157,7 +157,7 @@ The only strategy interfaces are dispatcher and idle policy.
 
 ### Validation
 
-- A row is rejected, with a reason, if its source equals its destination, a floor is out of range (`< 1` or `> n`), its time is negative or not an integer, its id repeats an earlier one, or no elevator serves both floors.
+- A row is rejected, with a reason, if its source equals its destination, a floor is out of range (`< 1` or `> n`), its time is negative or not an integer, its id repeats an earlier row's id (including earlier rejected rows), or no elevator serves both floors.
 - Rejected rows are reported in the summary and event log. The run continues with the valid rows.
 
 ### Dispatchers shipped
@@ -166,7 +166,7 @@ The only strategy interfaces are dispatcher and idle policy.
 - **Nearest car (`nearest_car`)**: picks the closest eligible elevator, preferring one already heading the right way or idle.
 - **Zone-based (`zone_based`)**: splits floors into contiguous zones (equal or RTT-balanced), keying off the non-lobby floor (`dest` if `source == 1`, `source` if `dest == 1`, else `dest`) with fallback to nearest eligible car.
 - **Cost-based (`cost_based`)**: runs an exact, stop-jumping (`O(stops)`) single-car LOOK rollout under the active dwell model (`2t + n*t`), sharing the pure LOOK stop-selection logic with the engine, and minimises **marginal system-wide total time**: `(new passenger's projected total time) + (added delay to all already-assigned and onboard passengers on that elevator)`. Capacity overflow is priced at its exact multi-sweep return cost and FIFO displacement rather than a magic constant.
-- **Fairness-weighted cost (`fair_cost`)**: extends `cost_based` using the scale-normalized quadratic wait objective $\Phi_\lambda(S) = \sum T_i + \lambda \sum (w_i^2 / n_{\text{floors}})$, where $\lambda$ is `fairness_weight` (`0.0` recovers `cost_based` identically), so the comparison runner can sweep $\lambda$ and plot a scale-invariant **Fairness vs. Efficiency** Pareto frontier (mean total time vs. p95/max wait time).
+- **Fairness-weighted cost (`fair_cost`)**: extends `cost_based` using a configurable wait-time exponent (`fairness_exponent`, default `2.0`) and fairness weight (`fairness_weight`, $\lambda$) with scale-normalized objective $\Phi_{\lambda,\alpha}(S) = \sum T_i + \lambda \sum (w_i^\alpha / n_{\text{floors}}^{\alpha - 1})$ (`0.0` recovers `cost_based` identically), so the comparison runner can sweep $\lambda$ (or $\alpha$) and plot a scale-invariant **Fairness vs. Efficiency** Pareto frontier (mean total time vs. p95/max wait time).
 
 ### Read-Only Snapshot Contract & Strategy Lifecycle
 
@@ -194,7 +194,7 @@ Ties break towards the lowest-numbered elevator. Nothing in the engine or the di
 ### Required outputs
 
 - **Positions file**: CSV with one row per tick starting at tick `0` and one column per elevator, each cell being that elevator's floor.
-- **Summary statistics**: minimum, maximum and average of wait time and of total time, printed and written to a file. Also median and 95th percentile of both, passengers carried and peak load per elevator, missed-pickup count, and the share of ticks each elevator was idle.
+- **Summary statistics**: minimum, maximum and average of wait time and of total time, printed and written to a file. Also median and 95th percentile of both, passengers carried and peak load per elevator, missed-pickup count, rejected rows with their reasons, and the share of ticks each elevator was idle (counting both `IDLE` and `REPOSITIONING` ticks—every tick the elevator is not serving real passengers).
 
 ### Comparison run
 

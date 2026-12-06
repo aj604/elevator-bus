@@ -48,7 +48,7 @@ class RoundRobinDispatcher(Dispatcher):
         eligible = [
             e.id
             for e in snapshot.elevators
-            if request.source in e.served_floors and request.dest in e.served_floors
+            if e.serves(request.source, request.dest)
         ]
         if not eligible:
             raise ValueError(

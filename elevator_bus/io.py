@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from elevator_bus.models import DoorState, EventLog
+from elevator_bus.models import DoorState, EventLog, EventType, RejectedRow
 
 
 def load_requests_csv(path: str | Path) -> list[dict[str, Any]]:
@@ -43,7 +43,9 @@ def format_positions_csv(event_log: EventLog) -> str:
 
 def write_positions_csv(event_log: EventLog, path: str | Path) -> None:
     """Write the elevator positions CSV to `path`."""
-    Path(path).write_text(format_positions_csv(event_log), encoding="utf-8")
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(format_positions_csv(event_log), encoding="utf-8")
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,13 +59,16 @@ class DistributionStats:
 
 @dataclass(frozen=True, slots=True)
 class ElevatorSummary:
+    """Per-elevator summary metrics.
+
+    `idle_share` is the fraction of simulated ticks the elevator spent in `IDLE`
+    or `REPOSITIONING` (i.e., not serving real passengers).
+    """
+
     id: int
     passengers_carried: int
     peak_load: int
-    idle_ticks: int
-    repositioning_ticks: int
-    idle_share: float  # (idle_ticks + repositioning_ticks) / num_ticks
-    pure_idle_share: float  # idle_ticks / num_ticks
+    idle_share: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,13 +76,16 @@ class SummaryStats:
     dispatcher_name: str
     idle_policy_name: str
     total_passengers: int
-    rejected_count: int
+    rejected: tuple[RejectedRow, ...]
     total_ticks: int
     missed_pickups: int
     wait_time: DistributionStats | None
-    travel_time: DistributionStats | None
     total_time: DistributionStats | None
     elevators: tuple[ElevatorSummary, ...]
+
+    @property
+    def rejected_count(self) -> int:
+        return len(self.rejected)
 
 
 def _percentile(sorted_vals: list[int], pct: float) -> float:
@@ -108,7 +116,11 @@ def _summarize_values(values: list[int]) -> DistributionStats | None:
 
 
 def compute_summary(event_log: EventLog) -> SummaryStats:
-    """Compute passenger and elevator summary statistics purely from an EventLog."""
+    """Compute passenger and elevator summary statistics purely from an EventLog.
+
+    An elevator's `idle_share` counts both `IDLE` and `REPOSITIONING` ticks
+    (every tick in which the elevator is not serving real passengers).
+    """
     req_tick: dict[str, int] = {}
     board_tick: dict[str, int] = {}
     alight_tick: dict[str, int] = {}
@@ -116,42 +128,35 @@ def compute_summary(event_log: EventLog) -> SummaryStats:
     missed_pickups = 0
 
     for ev in event_log.events:
-        if ev.event_type == "requested":
+        if ev.event_type is EventType.REQUESTED:
             req_tick[ev.passenger_id] = ev.tick
-        elif ev.event_type == "boarded":
+        elif ev.event_type is EventType.BOARDED:
             board_tick[ev.passenger_id] = ev.tick
             if ev.elevator_id is not None:
                 carried_by[ev.elevator_id] = carried_by.get(ev.elevator_id, 0) + 1
-        elif ev.event_type == "alighted":
+        elif ev.event_type is EventType.ALIGHTED:
             alight_tick[ev.passenger_id] = ev.tick
-        elif ev.event_type == "missed_pickup":
+        elif ev.event_type is EventType.MISSED_PICKUP:
             missed_pickups += 1
 
     waits: list[int] = []
-    travels: list[int] = []
     totals: list[int] = []
     for pid, rt in req_tick.items():
         if pid in board_tick and pid in alight_tick:
-            bt = board_tick[pid]
-            at = alight_tick[pid]
-            waits.append(bt - rt)
-            travels.append(at - bt)
-            totals.append(at - rt)
+            waits.append(board_tick[pid] - rt)
+            totals.append(alight_tick[pid] - rt)
 
     num_ticks = len(event_log.ticks)
     num_elevators = event_log.config.num_elevators
     peak_load = [0] * num_elevators
     idle_ticks = [0] * num_elevators
-    repositioning_ticks = [0] * num_elevators
 
     for snap in event_log.ticks:
         for e in snap.elevators:
             if e.load > peak_load[e.id]:
                 peak_load[e.id] = e.load
-            if e.door_state is DoorState.IDLE:
+            if e.door_state in (DoorState.IDLE, DoorState.REPOSITIONING):
                 idle_ticks[e.id] += 1
-            elif e.door_state is DoorState.REPOSITIONING:
-                repositioning_ticks[e.id] += 1
 
     denom = max(num_ticks, 1)
     elevator_summaries = tuple(
@@ -159,10 +164,7 @@ def compute_summary(event_log: EventLog) -> SummaryStats:
             id=i,
             passengers_carried=carried_by[i],
             peak_load=peak_load[i],
-            idle_ticks=idle_ticks[i],
-            repositioning_ticks=repositioning_ticks[i],
-            idle_share=(idle_ticks[i] + repositioning_ticks[i]) / denom,
-            pure_idle_share=idle_ticks[i] / denom,
+            idle_share=idle_ticks[i] / denom,
         )
         for i in range(num_elevators)
     )
@@ -171,11 +173,10 @@ def compute_summary(event_log: EventLog) -> SummaryStats:
         dispatcher_name=event_log.dispatcher_name,
         idle_policy_name=event_log.idle_policy_name,
         total_passengers=len(totals),
-        rejected_count=len(event_log.rejected),
+        rejected=event_log.rejected,
         total_ticks=num_ticks,
         missed_pickups=missed_pickups,
         wait_time=_summarize_values(waits),
-        travel_time=_summarize_values(travels),
         total_time=_summarize_values(totals),
         elevators=elevator_summaries,
     )
@@ -198,18 +199,23 @@ def format_summary(stats: SummaryStats) -> str:
         )
 
     lines.append(_fmt_dist("Wait time:", stats.wait_time))
-    lines.append(_fmt_dist("Travel time:", stats.travel_time))
     lines.append(_fmt_dist("Total time:", stats.total_time))
     lines.append("Per-elevator stats:")
     for e in stats.elevators:
         lines.append(
             f"  Elevator {e.id}: carried={e.passengers_carried}  peak_load={e.peak_load}  "
-            f"idle_share={e.idle_share:.1%} (pure_idle={e.pure_idle_share:.1%}, "
-            f"repositioning={e.repositioning_ticks}t)"
+            f"idle_share={e.idle_share:.1%}"
         )
+    if stats.rejected:
+        lines.append("Rejected rows:")
+        for row in stats.rejected:
+            prefix = f"row {row.row_index}" if row.row_index is not None else "row"
+            lines.append(f"  [{prefix}] {row.reason}: {row.raw}")
     return "\n".join(lines) + "\n"
 
 
 def write_summary(stats: SummaryStats, path: str | Path) -> None:
     """Write formatted summary statistics to `path`."""
-    Path(path).write_text(format_summary(stats), encoding="utf-8")
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(format_summary(stats), encoding="utf-8")
