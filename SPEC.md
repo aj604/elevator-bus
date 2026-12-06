@@ -109,15 +109,17 @@ The only strategy interfaces are dispatcher and idle policy.
   - `transfer_ticks_per_passenger` (default `1`)
   - `door_close_ticks` (default `1`)
   Together these yield a variable dwell of **`2t + n*t`** where `n = alighting + boarding` at that stop. Fixed per-stop deceleration/acceleration overhead is naturally absorbed into `door_open_ticks + door_close_ticks`. Setting all three to `0` reproduces a literal 0-dwell model; setting `transfer_ticks_per_passenger = 0` yields fixed dwell.
-- **Stop state machine:** each elevator is in one of `IDLE`, `MOVING`, `OPENING`, `ALIGHTING`, `BOARDING`, or `CLOSING`.
+- **Stop state machine:** each elevator is in one of `IDLE`, `REPOSITIONING`, `MOVING`, `OPENING`, `ALIGHTING`, `BOARDING`, or `CLOSING`.
+  - `REPOSITIONING` represents an elevator moving purely toward an idle-policy target (no real onboard or assigned-waiting passengers); it is immediately preempted the instant a real request is assigned to that car, and remains eligible for idle-policy re-targeting subject to cooldown/deadband.
+  - **Zero-delay phase chaining at tick boundaries:** each tick `t` is an instant and each interval `[t, t+1)` executes 1 unit of work (`MOVING`/`REPOSITIONING` 1 floor, or 1 tick of `OPENING`/`ALIGHTING`/`BOARDING`/`CLOSING`). When a phase timer hits `0` in Step 1 of tick `t`, the car immediately transitions to the next phase (or `MOVING`/`IDLE`) on that same tick `t` so `[t, t+1)` immediately performs the next phase's work with zero phantom stationary ticks.
   - Under the default `2t + n*t` model:
     - When an elevator stops at a floor on tick `t`, it enters `OPENING` (`door_open_ticks`).
-    - Next it enters `ALIGHTING`, exiting onboard passengers bound for that floor one per `transfer_ticks_per_passenger` in **LIFO** order (last boarded exits first, freeing capacity immediately as each passenger steps out).
-    - Next it enters `BOARDING`, boarding waiting passengers assigned to this car whose travel direction matches the car's departure direction, one per `transfer_ticks_per_passenger` in **FIFO** order (request order) until either none remain or capacity is reached.
-    - Next it enters `CLOSING` (`door_close_ticks`), and departs on the tick after `CLOSING` finishes (or transitions to `IDLE` if no pending stops remain).
-  - A passenger who requests at a floor while their assigned elevator is `OPENING`, `ALIGHTING`, or `BOARDING`, heading their way and with room, joins that stop's boarding queue (extending dwell by `transfer_ticks_per_passenger`). A passenger arriving after the car enters `CLOSING` waits for the next sweep.
+    - Next it enters `ALIGHTING`, exiting onboard passengers bound for that floor one per `transfer_ticks_per_passenger` in **LIFO** order (last boarded exits first, freeing capacity immediately as each passenger steps out). `alight_tick` is recorded when the passenger's transfer completes.
+    - Next it enters `BOARDING`, boarding waiting passengers assigned to this car whose travel direction matches the car's departure direction, one per `transfer_ticks_per_passenger` in **FIFO** order (request order) until either none remain or capacity is reached. `board_tick` is recorded when the passenger's transfer completes.
+    - Next it enters `CLOSING` (`door_close_ticks`), and departs on the tick `CLOSING` finishes (or transitions to `IDLE` if no pending stops remain).
+  - A passenger who requests at a floor while their assigned elevator is `OPENING`, `ALIGHTING`, or `BOARDING`, heading their way (or becoming idle) and with room, joins that stop's boarding queue (extending dwell by `transfer_ticks_per_passenger`). A passenger arriving after the car enters `CLOSING` waits for the next sweep.
   - An idle elevator assigned a passenger at its current floor immediately begins `OPENING` on that tick.
-  - When all three dwell parameters are `0`, `OPENING`, `ALIGHTING`, `BOARDING` and `CLOSING` collapse onto the arrival tick (all alighting and boarding complete on that tick and the car may depart on the next tick).
+  - When all three dwell parameters are `0`, `OPENING`, `ALIGHTING`, `BOARDING` and `CLOSING` chain in zero ticks on the arrival tick (all alighting and boarding complete on that tick and the car sets `MOVING` on that same tick).
 - **Canonical intra-tick order** (executed at every tick `t = 0, 1, 2, ...`):
   1. Advance elevators that were `MOVING` (step 1 floor toward target) and advance elapsed timers on in-progress door phases (`OPENING`, `ALIGHTING`, `BOARDING`, `CLOSING`).
   2. Reveal valid requests with `time == t` and assign each via the dispatcher (strictly no peeking at `time > t`).
@@ -132,18 +134,19 @@ The only strategy interfaces are dispatcher and idle policy.
 
 - Assignment is binding. Once the dispatcher returns an elevator, the passenger rides that elevator and no other.
 - The engine rejects an assignment to an elevator that does not exist or does not serve both the source and destination floors. This is a programming error and stops the run.
-- **FIFO hall boarding:** Waiting passengers at a floor board in request order until the elevator reaches capacity. A passenger left behind by a full elevator keeps their assignment and their place at the front of the queue; the engine records a missed pickup and retains the floor as a pending stop so the elevator returns on a later sweep.
+- **FIFO hall boarding & full-car bypass:** Waiting passengers at a floor board in request order until the elevator reaches capacity. A passenger left behind by a full elevator keeps their assignment and their place at the front of the queue; the engine records a `missed_pickup` event and retains the floor as a pending stop so the elevator returns on a later sweep. If a car arrives already at capacity (`load == capacity`) at a floor with `0` alighting passengers, it **bypasses the floor without stopping** (avoiding wasted door open/close dwell) and records a `missed_pickup` for each eligible waiting passenger left behind.
 - **LIFO car alighting:** When multiple onboard passengers share the same destination floor, they exit in LIFO order (most recently boarded exits first), reflecting physical position near the doors.
 - Capacity is enforced by the engine, never by the dispatcher.
 - No passenger waits indefinitely because every elevator sweeps (LOOK), hall boarding is FIFO, pending stops are never dropped, and the workload is finite.
 
 ### Direction logic
 
-- Each elevator follows a LOOK sweep: it keeps moving in its current direction while any pending stop (pickup or drop-off) lies ahead, reverses when none does and pending stops remain behind, and becomes `IDLE` when it has none.
-- **Reverse-direction pickup chasing:** An elevator may travel in one direction (e.g. UP, empty or finishing UP drop-offs) to reach a pending pickup at a higher floor whose passenger wants to go DOWN. Upon reaching the furthest pending stop in its current sweep direction, its departure direction reverses (to DOWN) and DOWN-bound waiting passengers board.
+- Each elevator follows a LOOK sweep: it keeps moving in its current direction while any pending stop (pickup or drop-off) lies ahead (including same-direction waiting passengers at its current floor), reverses when none does and pending stops remain behind, and becomes `IDLE` when it has none.
+- **Initial direction from `IDLE`:** When an `IDLE` car has pending work in both directions (above and below, or both UP- and DOWN-bound waiters at its current floor), it chooses the direction with the earliest `request_tick`; if tied on earliest `request_tick`, it chooses the **shorter excursion** (smaller furthest distance in that direction, tie-break `UP`). Once `MOVING` on real requests, it never reverses mid-sweep for a closer request behind it (preventing starvation).
+- **Reverse-direction pickup chasing:** An elevator may travel in one direction (e.g. UP, empty or finishing UP drop-offs) to reach a pending pickup at a higher floor whose passenger wants to go DOWN. Upon reaching the furthest pending stop in its current sweep direction (with no same-direction waiters at that floor), its departure direction reverses (to DOWN) and DOWN-bound waiting passengers board (FIFO).
 - A passenger boards only if their travel direction matches the direction the elevator will leave the floor in. At a reversal floor that is the new direction.
 - An elevator never reverses while a passenger on board has a destination ahead.
-- **Preempting idle moves:** An elevator moving purely toward an idle-policy target carries no real-request commitment; the instant a passenger is assigned to it, the idle target is cancelled and the elevator follows LOOK toward the real request.
+- **Preempting idle moves:** An elevator in `REPOSITIONING` carries no real-request commitment; the instant a passenger is assigned to it, the idle target is cancelled and the elevator follows LOOK toward the real request.
 
 ### Express elevators and vertical banking
 
@@ -161,9 +164,15 @@ The only strategy interfaces are dispatcher and idle policy.
 
 - **Round robin (`round_robin`)**: cycles across eligible elevators serving both floors.
 - **Nearest car (`nearest_car`)**: picks the closest eligible elevator, preferring one already heading the right way or idle.
-- **Zone-based (`zone_based`)**: splits floors into contiguous zones (equal or RTT-balanced), assigning by destination/origin zone with fallback to nearest eligible car.
-- **Cost-based (`cost_based`)**: simulates each eligible elevator's projected LOOK route under the active dwell model (`2t + n*t`) and minimises **marginal system-wide total time**: `(new passenger's projected total time) + (added delay to all already-assigned and onboard passengers on that elevator)`, plus an overflow penalty if projected load exceeds capacity. Because `2t + n*t` penalises both extra stops (`2t` open/close) and overcrowded stops (`1t` per transfer × onboard riders), this naturally balances co-destination batching against parallel boarding/load spreading.
-- **Fairness-weighted cost (`fair_cost`)**: extends `cost_based` with a configurable wait-time exponent / fairness weight (`fairness_weight`), penalising long individual waits super-linearly so the comparison runner can sweep and plot the **Fairness vs. Efficiency** Pareto frontier (mean total time vs. p95/max wait time).
+- **Zone-based (`zone_based`)**: splits floors into contiguous zones (equal or RTT-balanced), keying off the non-lobby floor (`dest` if `source == 1`, `source` if `dest == 1`, else `dest`) with fallback to nearest eligible car.
+- **Cost-based (`cost_based`)**: runs an exact, stop-jumping (`O(stops)`) single-car LOOK rollout under the active dwell model (`2t + n*t`), sharing the pure LOOK stop-selection logic with the engine, and minimises **marginal system-wide total time**: `(new passenger's projected total time) + (added delay to all already-assigned and onboard passengers on that elevator)`. Capacity overflow is priced at its exact multi-sweep return cost and FIFO displacement rather than a magic constant.
+- **Fairness-weighted cost (`fair_cost`)**: extends `cost_based` using the scale-normalized quadratic wait objective $\Phi_\lambda(S) = \sum T_i + \lambda \sum (w_i^2 / n_{\text{floors}})$, where $\lambda$ is `fairness_weight` (`0.0` recovers `cost_based` identically), so the comparison runner can sweep $\lambda$ and plot a scale-invariant **Fairness vs. Efficiency** Pareto frontier (mean total time vs. p95/max wait time).
+
+### Read-Only Snapshot Contract & Strategy Lifecycle
+
+- Dispatchers and idle policies receive a frozen `SystemSnapshot` containing: `tick`, `num_floors`, `timing` (`door_open_ticks`, `door_close_ticks`, `transfer_ticks_per_passenger`), `revealed_requests` (valid requests with `time == tick` only, ensuring zero peeking for `adaptive`), and per-elevator snapshots (`id`, `floor`, `direction`, `door_state`, `phase_ticks_remaining`, `capacity`, `served_floors`, `onboard` in boarding order for LIFO, `waiting` in FIFO order with `request_tick`, `idle_target`, `idle_since_tick`).
+- When multiple requests share the same `time == t`, the snapshot is rebuilt after each binding assignment so subsequent requests at tick `t` see updated `waiting` queues.
+- Both `Dispatcher` and `IdlePolicy` expose a `reset(config)` hook (default no-op), called by the engine at tick `0`, ensuring stateful strategies (`round_robin`, `adaptive`) are deterministic across repeated runs.
 
 Ties break towards the lowest-numbered elevator. Nothing in the engine or the dispatchers uses randomness.
 
@@ -177,7 +186,7 @@ Ties break towards the lowest-numbered elevator. Nothing in the engine or the di
 ### Event log
 
 - Holds the configuration: floors, elevator count, capacity, `door_open_ticks`, `door_close_ticks`, `transfer_ticks_per_passenger`, served floors, starting floors, idle prior weights (if any), and the dispatcher and idle policy names.
-- Holds every elevator's floor, direction, door state (`IDLE`/`MOVING`/`OPENING`/`ALIGHTING`/`BOARDING`/`CLOSING`) and load at every tick.
+- Holds every elevator's floor, direction, door state (`IDLE`/`REPOSITIONING`/`MOVING`/`OPENING`/`ALIGHTING`/`BOARDING`/`CLOSING`) and load at every tick.
 - Holds passenger events with their tick: `requested`, `assigned` (with elevator), `boarded`, `alighted`, `missed_pickup`.
 - Holds rejected rows with reasons.
 - Serialises to JSON for the viewer.
