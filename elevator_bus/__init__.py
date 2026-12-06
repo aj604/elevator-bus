@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from elevator_bus.engine import InvalidAssignmentError, run_simulation
@@ -53,6 +53,7 @@ def simulate(
     door_close_ticks: int | None = None,
     starting_floors: Sequence[int] | None = None,
     served_floors: Sequence[Iterable[int]] | None = None,
+    idle_prior_weights: Mapping[int, float] | None = None,
     dispatcher: Dispatcher | None = None,
     idle_policy: IdlePolicy | None = None,
     config: SimulationConfig | None = None,
@@ -67,6 +68,7 @@ def simulate(
         "door_close_ticks": door_close_ticks,
         "starting_floors": starting_floors,
         "served_floors": served_floors,
+        "idle_prior_weights": idle_prior_weights,
     }
     provided_overrides = [k for k, v in config_overrides.items() if v is not None]
 
@@ -97,6 +99,8 @@ def simulate(
             cfg_kwargs["starting_floors"] = tuple(starting_floors)
         if served_floors is not None:
             cfg_kwargs["served_floors"] = tuple(frozenset(fs) for fs in served_floors)
+        if idle_prior_weights is not None:
+            cfg_kwargs["idle_prior_weights"] = idle_prior_weights
         resolved_config = SimulationConfig(**cfg_kwargs)
 
     return run_simulation(

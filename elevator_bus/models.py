@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from types import MappingProxyType
 from typing import Any
 
 
@@ -103,6 +106,7 @@ class SimulationConfig:
     timing: TimingConfig = field(default_factory=TimingConfig)
     starting_floors: tuple[int, ...] | None = None
     served_floors: tuple[frozenset[int], ...] | None = None
+    idle_prior_weights: Mapping[int, float] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.num_floors, int) or isinstance(self.num_floors, bool) or self.num_floors < 2:
@@ -139,6 +143,25 @@ class SimulationConfig:
                             f"served_floors[{idx}] contains out-of-range floor {fl!r}"
                         )
 
+        if self.idle_prior_weights is not None:
+            validated_weights: dict[int, float] = {}
+            for fl, weight in self.idle_prior_weights.items():
+                if not isinstance(fl, int) or isinstance(fl, bool) or fl < 1 or fl > self.num_floors:
+                    raise ValueError(
+                        f"idle_prior_weights floor {fl!r} out of range 1..{self.num_floors}"
+                    )
+                if (
+                    not isinstance(weight, (int, float))
+                    or isinstance(weight, bool)
+                    or not math.isfinite(weight)
+                    or weight < 0
+                ):
+                    raise ValueError(
+                        f"idle_prior_weights[{fl}]={weight!r} must be a finite non-negative number"
+                    )
+                validated_weights[fl] = float(weight)
+            object.__setattr__(self, "idle_prior_weights", MappingProxyType(validated_weights))
+
     def resolved_starting_floors(self) -> tuple[int, ...]:
         if self.starting_floors is not None:
             return self.starting_floors
@@ -160,6 +183,11 @@ class SimulationConfig:
             "door_close_ticks": self.timing.door_close_ticks,
             "starting_floors": list(self.resolved_starting_floors()),
             "served_floors": [sorted(fs) for fs in self.resolved_served_floors()],
+            "idle_prior_weights": (
+                {fl: w for fl, w in sorted(self.idle_prior_weights.items())}
+                if self.idle_prior_weights is not None
+                else None
+            ),
         }
 
 

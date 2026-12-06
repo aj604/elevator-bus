@@ -482,6 +482,30 @@ def test_simulate_rejects_conflicting_config_and_kwargs() -> None:
     cfg = SimulationConfig(num_floors=8, num_elevators=2)
     with pytest.raises(ValueError, match="Cannot pass both 'config'"):
         simulate([(0, "p1", 1, 3)], config=cfg, num_floors=12)
+    with pytest.raises(ValueError, match="Cannot pass both 'config'"):
+        simulate([(0, "p1", 1, 3)], config=cfg, idle_prior_weights={1: 5.0})
+
+
+def test_idle_prior_weights_validation_and_event_log_serialization() -> None:
+    log = simulate(
+        [(0, "p1", 1, 4)],
+        num_floors=10,
+        num_elevators=1,
+        idle_prior_weights={5: 2.5, 1: 10},
+    )
+    assert log.config.idle_prior_weights is not None
+    assert dict(log.config.idle_prior_weights) == {1: 10.0, 5: 2.5}
+    assert log.to_dict()["config"]["idle_prior_weights"] == {1: 10.0, 5: 2.5}
+
+    with pytest.raises(TypeError):
+        log.config.idle_prior_weights[1] = 99.0  # type: ignore[index]
+
+    with pytest.raises(ValueError, match="out of range"):
+        SimulationConfig(num_floors=5, idle_prior_weights={6: 1.0})
+    with pytest.raises(ValueError, match="finite non-negative"):
+        SimulationConfig(num_floors=5, idle_prior_weights={1: -0.5})
+    with pytest.raises(ValueError, match="finite non-negative"):
+        SimulationConfig(num_floors=5, idle_prior_weights={1: float("nan")})
 
 
 def test_run_simulation_uses_injected_strategies_only() -> None:
