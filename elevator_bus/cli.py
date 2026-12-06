@@ -3,32 +3,24 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 
 from elevator_bus import (
-    Dispatcher,
-    IdlePolicy,
     RoundRobinDispatcher,
     SimulationConfig,
     StayIdlePolicy,
     TimingConfig,
     compute_summary,
     format_summary,
+    list_dispatchers,
+    list_idle_policies,
     load_requests_csv,
     simulate,
     write_positions_csv,
     write_summary,
 )
 from elevator_bus.io import write_text
-
-DISPATCHERS: dict[str, Callable[[], Dispatcher]] = {
-    RoundRobinDispatcher.name: RoundRobinDispatcher,
-}
-
-IDLE_POLICIES: dict[str, Callable[[], IdlePolicy]] = {
-    StayIdlePolicy.name: StayIdlePolicy,
-}
 
 
 def _parse_int_list(raw: str) -> list[int]:
@@ -129,13 +121,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dispatcher",
-        choices=sorted(DISPATCHERS),
+        choices=list_dispatchers(),
         default=RoundRobinDispatcher.name,
         help=f"Dispatcher strategy (default: {RoundRobinDispatcher.name})",
     )
     parser.add_argument(
         "--idle-policy",
-        choices=sorted(IDLE_POLICIES),
+        choices=list_idle_policies(),
         default=StayIdlePolicy.name,
         help=f"Idle staging policy (default: {StayIdlePolicy.name})",
     )
@@ -196,8 +188,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     log = simulate(
         rows,
         config=config,
-        dispatcher=DISPATCHERS[args.dispatcher](),
-        idle_policy=IDLE_POLICIES[args.idle_policy](),
+        dispatcher=args.dispatcher,
+        idle_policy=args.idle_policy,
     )
     summary = compute_summary(log)
 

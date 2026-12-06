@@ -35,10 +35,22 @@ from elevator_bus.models import (
     serves_trip,
 )
 from elevator_bus.strategies import (
+    DISPATCHER_REGISTRY,
+    IDLE_POLICY_REGISTRY,
     Dispatcher,
     IdlePolicy,
     RoundRobinDispatcher,
     StayIdlePolicy,
+    StrategyRegistry,
+    UnknownStrategyError,
+    get_dispatcher,
+    get_idle_policy,
+    list_dispatchers,
+    list_idle_policies,
+    register_dispatcher,
+    register_idle_policy,
+    unregister_dispatcher,
+    unregister_idle_policy,
 )
 
 
@@ -58,8 +70,8 @@ def simulate(
     starting_floors: Sequence[int] | None = None,
     served_floors: Sequence[Iterable[int]] | None = None,
     idle_prior_weights: Mapping[int, float] | None = None,
-    dispatcher: Dispatcher | None = None,
-    idle_policy: IdlePolicy | None = None,
+    dispatcher: Dispatcher | str | None = None,
+    idle_policy: IdlePolicy | str | None = None,
     config: SimulationConfig | None = None,
 ) -> EventLog:
     """Run an elevator simulation on a plain list of requests with sensible defaults."""
@@ -89,15 +101,24 @@ def simulate(
     else:
         config = SimulationConfig(timing=TimingConfig(**timing_kwargs), **config_kwargs)
 
+    resolved_dispatcher = DISPATCHER_REGISTRY.resolve(
+        dispatcher, default=RoundRobinDispatcher.name
+    )
+    resolved_idle_policy = IDLE_POLICY_REGISTRY.resolve(
+        idle_policy, default=StayIdlePolicy.name
+    )
+
     return run_simulation(
         requests,
         config=config,
-        dispatcher=dispatcher if dispatcher is not None else RoundRobinDispatcher(),
-        idle_policy=idle_policy if idle_policy is not None else StayIdlePolicy(),
+        dispatcher=resolved_dispatcher,
+        idle_policy=resolved_idle_policy,
     )
 
 
 __all__ = [
+    "DISPATCHER_REGISTRY",
+    "IDLE_POLICY_REGISTRY",
     "Direction",
     "Dispatcher",
     "DistributionStats",
@@ -116,17 +137,27 @@ __all__ = [
     "RoundRobinDispatcher",
     "SimulationConfig",
     "StayIdlePolicy",
+    "StrategyRegistry",
     "SummaryStats",
     "SystemSnapshot",
     "TickSnapshot",
     "TimingConfig",
+    "UnknownStrategyError",
     "compute_summary",
     "format_positions_csv",
     "format_summary",
+    "get_dispatcher",
+    "get_idle_policy",
+    "list_dispatchers",
+    "list_idle_policies",
     "load_requests_csv",
+    "register_dispatcher",
+    "register_idle_policy",
     "run_simulation",
     "serves_trip",
     "simulate",
+    "unregister_dispatcher",
+    "unregister_idle_policy",
     "write_positions_csv",
     "write_summary",
 ]

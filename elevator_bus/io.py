@@ -64,13 +64,14 @@ class DistributionStats:
 class ElevatorSummary:
     """Per-elevator summary metrics.
 
-    `idle_share` is the fraction of simulated ticks the elevator spent in `IDLE`
-    or `REPOSITIONING` (i.e., not serving real passengers).
+    `idle_ticks` and `idle_share` count both `IDLE` and `REPOSITIONING` ticks
+    (i.e., every simulated tick in which the elevator is not serving real passengers).
     """
 
     id: int
     passengers_carried: int
     peak_load: int
+    idle_ticks: int
     idle_share: float
 
 
@@ -83,6 +84,7 @@ class SummaryStats:
     total_ticks: int
     missed_pickups: int
     wait_time: DistributionStats | None
+    travel_time: DistributionStats | None
     total_time: DistributionStats | None
     elevators: tuple[ElevatorSummary, ...]
 
@@ -121,8 +123,9 @@ def _summarize_values(values: list[int]) -> DistributionStats | None:
 def compute_summary(event_log: EventLog) -> SummaryStats:
     """Compute passenger and elevator summary statistics purely from an EventLog.
 
-    An elevator's `idle_share` counts both `IDLE` and `REPOSITIONING` ticks
-    (every tick in which the elevator is not serving real passengers).
+    An elevator's `idle_ticks` and `idle_share` count both `IDLE` and
+    `REPOSITIONING` ticks (every tick in which the elevator is not serving
+    real passengers).
     """
     req_tick: dict[str, int] = {}
     board_tick: dict[str, int] = {}
@@ -143,11 +146,15 @@ def compute_summary(event_log: EventLog) -> SummaryStats:
             missed_pickups += 1
 
     waits: list[int] = []
+    travels: list[int] = []
     totals: list[int] = []
     for pid, rt in req_tick.items():
         if pid in board_tick and pid in alight_tick:
-            waits.append(board_tick[pid] - rt)
-            totals.append(alight_tick[pid] - rt)
+            bt = board_tick[pid]
+            at = alight_tick[pid]
+            waits.append(bt - rt)
+            travels.append(at - bt)
+            totals.append(at - rt)
 
     num_ticks = len(event_log.ticks)
     num_elevators = event_log.config.num_elevators
@@ -167,6 +174,7 @@ def compute_summary(event_log: EventLog) -> SummaryStats:
             id=i,
             passengers_carried=carried_by[i],
             peak_load=peak_load[i],
+            idle_ticks=idle_ticks[i],
             idle_share=idle_ticks[i] / denom,
         )
         for i in range(num_elevators)
@@ -180,6 +188,7 @@ def compute_summary(event_log: EventLog) -> SummaryStats:
         total_ticks=num_ticks,
         missed_pickups=missed_pickups,
         wait_time=_summarize_values(waits),
+        travel_time=_summarize_values(travels),
         total_time=_summarize_values(totals),
         elevators=elevator_summaries,
     )
@@ -202,12 +211,13 @@ def format_summary(stats: SummaryStats) -> str:
         )
 
     lines.append(_fmt_dist("Wait time:", stats.wait_time))
+    lines.append(_fmt_dist("Travel time:", stats.travel_time))
     lines.append(_fmt_dist("Total time:", stats.total_time))
     lines.append("Per-elevator stats:")
     for e in stats.elevators:
         lines.append(
             f"  Elevator {e.id}: carried={e.passengers_carried}  peak_load={e.peak_load}  "
-            f"idle_share={e.idle_share:.1%}"
+            f"idle_ticks={e.idle_ticks}  idle_share={e.idle_share:.1%}"
         )
     if stats.rejected:
         lines.append("Rejected rows:")

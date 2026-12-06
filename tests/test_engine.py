@@ -179,6 +179,7 @@ def test_single_passenger_default_dwell_exact_trace() -> None:
 
     summary = compute_summary(log)
     assert summary.wait_time is not None and summary.wait_time.avg == 2.0
+    assert summary.travel_time is not None and summary.travel_time.avg == 5.0
     assert summary.total_time is not None and summary.total_time.avg == 7.0
 
 
@@ -202,6 +203,7 @@ def test_single_passenger_zero_dwell_exact_trace() -> None:
 
     summary = compute_summary(log)
     assert summary.wait_time is not None and summary.wait_time.avg == 0.0
+    assert summary.travel_time is not None and summary.travel_time.avg == 2.0
     assert summary.total_time is not None and summary.total_time.avg == 2.0
 
 
@@ -655,7 +657,12 @@ def test_zero_valid_requests() -> None:
     summary = compute_summary(log)
     assert summary.total_passengers == 0
     assert summary.wait_time is None
+    assert summary.travel_time is None
     assert summary.total_time is None
+    assert [e.idle_ticks for e in summary.elevators] == [1, 1]
+    assert [e.idle_share for e in summary.elevators] == [1.0, 1.0]
+    rendered = format_summary(summary)
+    assert "Travel time: n/a" in rendered
 
 
 def test_random_workloads_preserve_all_invariants() -> None:
@@ -814,6 +821,14 @@ def test_seam2_summary_stats_from_fixed_event_log() -> None:
     assert summary.wait_time.median == 4.0
     assert summary.wait_time.p95 == pytest.approx(9.2)
 
+    # Travel times: [3, 5, 6, 9, 15] -> min=3, max=15, avg=7.6, median=6.0, p95=13.8
+    assert summary.travel_time is not None
+    assert summary.travel_time.min == 3.0
+    assert summary.travel_time.max == 15.0
+    assert summary.travel_time.avg == pytest.approx(7.6)
+    assert summary.travel_time.median == 6.0
+    assert summary.travel_time.p95 == pytest.approx(13.8)
+
     # Total times: [3, 7, 10, 15, 25] -> min=3, max=25, avg=12.0, median=10.0, p95=23.0
     assert summary.total_time is not None
     assert summary.total_time.min == 3.0
@@ -822,18 +837,23 @@ def test_seam2_summary_stats_from_fixed_event_log() -> None:
     assert summary.total_time.median == 10.0
     assert summary.total_time.p95 == pytest.approx(23.0)
 
-    # Per-elevator metrics (idle_share includes IDLE + REPOSITIONING ticks).
+    # Per-elevator metrics (idle_ticks & idle_share include IDLE + REPOSITIONING ticks).
     e0, e1 = summary.elevators
     assert e0.passengers_carried == 3
     assert e0.peak_load == 2
+    assert e0.idle_ticks == 3
     assert e0.idle_share == pytest.approx(0.3)
     assert e1.passengers_carried == 2
     assert e1.peak_load == 1
+    assert e1.idle_ticks == 7
     assert e1.idle_share == pytest.approx(0.7)
 
     rendered = format_summary(summary)
     assert "Wait time:" in rendered
+    assert "Travel time: min=3.0  avg=7.60  median=6.0  p95=13.8  max=15.0" in rendered
     assert "Total time:" in rendered
+    assert "idle_ticks=3  idle_share=30.0%" in rendered
+    assert "idle_ticks=7  idle_share=70.0%" in rendered
     assert "Missed pickups: 2" in rendered
     assert "Rejected rows:" in rendered
     assert "invalid time -1" in rendered
