@@ -283,6 +283,77 @@ def test_compute_balanced_bands_floor_weights() -> None:
     _assert_valid_band_partition(bands_zero, 40, 3)
 
 
+def test_compute_balanced_bands_floating_point_and_extreme_weights() -> None:
+    baseline = compute_balanced_bands(10, 3)
+
+    # Uniform decimal / normalized weights must not trigger complex-number TypeError
+    # from prefix-sum subtraction rounding and must match the unweighted baseline.
+    for w in (0.1, 0.3, 1.0 / 9.0):
+        bands = compute_balanced_bands(
+            10, 3, floor_weights={fl: w for fl in range(2, 11)}
+        )
+        _assert_valid_band_partition(bands, 10, 3)
+        assert bands == baseline
+
+    # Hub + fractional baseline weights isolate the hub without complex-number crashes.
+    hub_bands = compute_balanced_bands(
+        5, 2, floor_weights={2: 5.0, 3: 0.1, 4: 0.1, 5: 0.1}
+    )
+    assert hub_bands == (frozenset({1, 2}), frozenset({1, 3, 4, 5}))
+
+    # Extreme weight disparity must not cancel upper-bank demand to 0.0:
+    # With 10**16 cars on bank 0 and 1 car on bank 1, keeping floor 3 in bank 0
+    # reduces bank 1's load from 2*RTT(3..4) (~49.5) to RTT(4) (22.8).
+    # Prefix-sum subtraction cancels demand(3..4) to 0.0 and wrongly returns ({1,2}, {1,3,4}).
+    extreme_bands = compute_balanced_bands(
+        4,
+        2,
+        cars_per_bank=[10**16, 1],
+        floor_weights={2: 1e16, 3: 1.0, 4: 1.0},
+    )
+    assert extreme_bands == (frozenset({1, 2, 3}), frozenset({1, 4}))
+
+
+def test_up_peak_rtt_clamps_floating_point_boundary_overshoot() -> None:
+    # If demand is slightly below weights[f] due to IEEE-754 rounding (p > 1.0),
+    # max(0.0, 1.0 - p) prevents a negative base raised to fractional passengers_per_trip
+    # from returning a complex number.
+    single_weights = [0.0, 0.0, 0.1]
+    rtt_clamped = _up_peak_rtt(
+        2,
+        2,
+        single_weights,
+        demand=0.3 - 0.2,  # 0.09999999999999998 < 0.1
+        passengers_per_trip=6.4,
+        timing=TimingConfig(),
+    )
+    assert isinstance(rtt_clamped, float)
+    assert math.isclose(rtt_clamped, 2.0 * (2.0 - 1.0) + 2.0 * 2.0 + 2.0 * 6.4 * 1.0)
+
+    # When cumulative probabilities sum slightly above 1.0 with a trailing zero-weight
+    # floor, clamping cum to 1.0 guarantees adding a zero-weight top floor cannot
+    # strictly decrease expected highest reversal floor H (and therefore RTT).
+    trailing_zero_weights = [0.0, 0.0] + [0.3] * 6 + [0.0]
+    demand = math.fsum(trailing_zero_weights[2:9])
+    rtt_without_zero = _up_peak_rtt(
+        2,
+        7,
+        trailing_zero_weights,
+        demand=demand,
+        passengers_per_trip=6.4,
+        timing=TimingConfig(0, 0, 0),
+    )
+    rtt_with_zero = _up_peak_rtt(
+        2,
+        8,
+        trailing_zero_weights,
+        demand=demand,
+        passengers_per_trip=6.4,
+        timing=TimingConfig(0, 0, 0),
+    )
+    assert rtt_with_zero == rtt_without_zero
+
+
 def test_up_peak_rtt_matches_hand_calculated_textbook_formulas() -> None:
     # Single floor bank (lo=hi=10): S=1, H=10 -> RTT = 2*(10-1) + (1+1)*2 + 2*4*1 = 18 + 4 + 8 = 30.
     weights = [0.0] + [1.0] * 10
@@ -624,6 +695,49 @@ def test_zone_based_equal_vs_balanced_modes() -> None:
     assert _assigned_map(log_bal)["p13"] == 0
     assert _assigned_map(log_eq)["p35"] == 3
     assert _assigned_map(log_bal)["p35"] == 3
+
+
+def test_zone_based_balanced_mode_with_floating_point_floor_weights() -> None:
+    reqs = [(0, "p1", 1, 4), (0, "p2", 1, 7), (0, "p3", 1, 10)]
+    base_disp = ZoneBasedDispatcher(mode="balanced")
+    norm_disp = ZoneBasedDispatcher(
+        mode="balanced",
+        floor_weights={fl: 0.1 for fl in range(2, 11)},
+    )
+    log_base = simulate(reqs, num_floors=10, num_elevators=3, dispatcher=base_disp)
+    log_norm = simulate(reqs, num_floors=10, num_elevators=3, dispatcher=norm_disp)
+
+    assert_log_invariants(log_norm)
+    assert norm_disp.resolved_zones == base_disp.resolved_zones
+    assert log_norm.to_json() == log_base.to_json()
+
+    # Hub + fractional baseline weights reshape the balanced zones and route floor 3 to Car 1.
+    hub_weights = {2: 5.0, 3: 0.1, 4: 0.1, 5: 0.1}
+    hub_disp = ZoneBasedDispatcher(mode="balanced", floor_weights=hub_weights)
+    unweighted_disp = ZoneBasedDispatcher(mode="balanced")
+    hub_reqs = [(0, "p2", 1, 2), (0, "p3", 1, 3)]
+    log_hub = simulate(hub_reqs, num_floors=5, num_elevators=2, dispatcher=hub_disp)
+    log_unweighted = simulate(
+        hub_reqs, num_floors=5, num_elevators=2, dispatcher=unweighted_disp
+    )
+
+    assert_log_invariants(log_hub)
+    assert hub_disp.resolved_zones == (frozenset({1, 2}), frozenset({1, 3, 4, 5}))
+    assert unweighted_disp.resolved_zones == (frozenset({1, 2, 3}), frozenset({1, 4, 5}))
+    assert _assigned_map(log_hub) == {"p2": 0, "p3": 1}
+    assert _assigned_map(log_unweighted) == {"p2": 0, "p3": 0}
+
+    # Lazy zone construction via direct assign() without reset() also handles float weights.
+    lazy_disp = ZoneBasedDispatcher(
+        mode="balanced",
+        floor_weights={fl: 0.3 for fl in range(2, 11)},
+    )
+    snap = _make_snapshot(
+        (_make_elevator(0, 1), _make_elevator(1, 1), _make_elevator(2, 1)),
+        num_floors=10,
+    )
+    assert lazy_disp.assign(Request(0, "p9", 1, 9), snap) == 2
+    assert lazy_disp.resolved_zones == base_disp.resolved_zones
 
 
 def test_zone_based_multi_car_zone_uses_nearest_car_within_zone() -> None:

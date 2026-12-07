@@ -91,12 +91,14 @@ def _up_peak_rtt(
     """
     probs = [weights[f] / demand for f in range(lo, hi + 1)]
 
-    expected_stops = sum(1.0 - (1.0 - p) ** passengers_per_trip for p in probs)
+    expected_stops = sum(
+        1.0 - max(0.0, 1.0 - p) ** passengers_per_trip for p in probs
+    )
 
     cum = 0.0
     highest_sub = 0.0
     for p in probs[:-1]:
-        cum += p
+        cum = min(1.0, cum + p)
         highest_sub += cum ** passengers_per_trip
     expected_highest = hi - highest_sub
 
@@ -160,11 +162,7 @@ def compute_balanced_bands(
     if validated_weights is not None:
         for fl, w in validated_weights.items():
             weights[fl] = w
-    prefix_demand = [0.0] * (num_floors + 1)
-    for fl in range(2, num_floors + 1):
-        prefix_demand[fl] = prefix_demand[fl - 1] + weights[fl]
-
-    if prefix_demand[num_floors] <= 0.0:
+    if math.fsum(weights[2:]) <= 0.0:
         raise ValueError("floor_weights must assign positive total weight to non-lobby floors")
 
     if num_banks == 1:
@@ -178,7 +176,7 @@ def compute_balanced_bands(
         cached = weighted_rtt_cache.get(key)
         if cached is not None:
             return cached
-        demand = prefix_demand[hi] - prefix_demand[lo - 1]
+        demand = math.fsum(weights[lo : hi + 1])
         if demand <= 0.0:
             val = 0.0
         else:
