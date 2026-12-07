@@ -69,6 +69,18 @@ def serves_trip(served_floors: frozenset[int], source: int, dest: int) -> bool:
     return source in served_floors and dest in served_floors
 
 
+def _require_mapping(value: Any, label: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be a JSON object, got {type(value).__name__}")
+    return value
+
+
+def _require_sequence(value: Any, label: str) -> list[Any]:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"{label} must be a JSON array, got {type(value).__name__}")
+    return list(value)
+
+
 @dataclass(frozen=True, slots=True)
 class TimingConfig:
     door_open_ticks: int = 1
@@ -190,6 +202,41 @@ class SimulationConfig:
             ),
         }
 
+    @classmethod
+    def from_dict(cls, data: Any) -> SimulationConfig:
+        obj = _require_mapping(data, "config")
+        raw_weights = obj.get("idle_prior_weights")
+        idle_weights: dict[int, float] | None = None
+        if raw_weights is not None:
+            weights_map = _require_mapping(raw_weights, "config.idle_prior_weights")
+            idle_weights = {int(k): float(v) for k, v in weights_map.items()}
+        raw_starting = obj.get("starting_floors")
+        raw_served = obj.get("served_floors")
+        return cls(
+            num_floors=obj["num_floors"],
+            num_elevators=obj["num_elevators"],
+            capacity=obj["capacity"],
+            timing=TimingConfig(
+                door_open_ticks=obj["door_open_ticks"],
+                transfer_ticks_per_passenger=obj["transfer_ticks_per_passenger"],
+                door_close_ticks=obj["door_close_ticks"],
+            ),
+            starting_floors=(
+                tuple(_require_sequence(raw_starting, "config.starting_floors"))
+                if raw_starting is not None
+                else None
+            ),
+            served_floors=(
+                tuple(
+                    frozenset(_require_sequence(fs, f"config.served_floors[{i}]"))
+                    for i, fs in enumerate(_require_sequence(raw_served, "config.served_floors"))
+                )
+                if raw_served is not None
+                else None
+            ),
+            idle_prior_weights=idle_weights,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class PassengerSnapshot:
@@ -258,6 +305,17 @@ class ElevatorTickState:
             "load": self.load,
         }
 
+    @classmethod
+    def from_dict(cls, data: Any) -> ElevatorTickState:
+        obj = _require_mapping(data, "elevator_tick_state")
+        return cls(
+            id=int(obj["id"]),
+            floor=int(obj["floor"]),
+            direction=Direction[str(obj["direction"])],
+            door_state=DoorState(str(obj["door_state"])),
+            load=int(obj["load"]),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class TickSnapshot:
@@ -269,6 +327,17 @@ class TickSnapshot:
             "tick": self.tick,
             "elevators": [e.to_dict() for e in self.elevators],
         }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> TickSnapshot:
+        obj = _require_mapping(data, "tick_snapshot")
+        return cls(
+            tick=int(obj["tick"]),
+            elevators=tuple(
+                ElevatorTickState.from_dict(e)
+                for e in _require_sequence(obj["elevators"], "tick_snapshot.elevators")
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,6 +366,19 @@ class PassengerEvent:
             d["dest"] = self.dest
         return d
 
+    @classmethod
+    def from_dict(cls, data: Any) -> PassengerEvent:
+        obj = _require_mapping(data, "event")
+        return cls(
+            tick=int(obj["tick"]),
+            event_type=EventType(str(obj["event_type"])),
+            passenger_id=str(obj["passenger_id"]),
+            elevator_id=int(obj["elevator_id"]) if obj.get("elevator_id") is not None else None,
+            floor=int(obj["floor"]) if obj.get("floor") is not None else None,
+            source=int(obj["source"]) if obj.get("source") is not None else None,
+            dest=int(obj["dest"]) if obj.get("dest") is not None else None,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class RejectedRow:
@@ -310,6 +392,16 @@ class RejectedRow:
             "reason": self.reason,
             "row_index": self.row_index,
         }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> RejectedRow:
+        obj = _require_mapping(data, "rejected_row")
+        raw_idx = obj.get("row_index")
+        return cls(
+            raw=obj["raw"],
+            reason=str(obj["reason"]),
+            row_index=int(raw_idx) if raw_idx is not None else None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,3 +425,32 @@ class EventLog:
 
     def to_json(self, indent: int | None = None) -> str:
         return json.dumps(self.to_dict(), indent=indent)
+
+    @classmethod
+    def from_dict(cls, data: Any) -> EventLog:
+        obj = _require_mapping(data, "event_log")
+        config = SimulationConfig.from_dict(obj["config"])
+        raw_ticks = _require_sequence(obj["ticks"], "event_log.ticks")
+        if not raw_ticks:
+            raise ValueError("event_log.ticks must contain at least one tick snapshot")
+        ticks = tuple(TickSnapshot.from_dict(t) for t in raw_ticks)
+        for snap in ticks:
+            if len(snap.elevators) != config.num_elevators:
+                raise ValueError(
+                    f"tick {snap.tick} has {len(snap.elevators)} elevators, "
+                    f"expected {config.num_elevators}"
+                )
+        raw_events = _require_sequence(obj["events"], "event_log.events")
+        raw_rejected = _require_sequence(obj.get("rejected", ()), "event_log.rejected")
+        return cls(
+            config=config,
+            dispatcher_name=str(obj["dispatcher"]),
+            idle_policy_name=str(obj["idle_policy"]),
+            ticks=ticks,
+            events=tuple(PassengerEvent.from_dict(e) for e in raw_events),
+            rejected=tuple(RejectedRow.from_dict(r) for r in raw_rejected),
+        )
+
+    @classmethod
+    def from_json(cls, raw: str) -> EventLog:
+        return cls.from_dict(json.loads(raw))
