@@ -295,9 +295,10 @@ def _build_idle_policy_specs(
     for entry in raw:
         resolved = resolve_idle_policy(entry)
         name = entry if isinstance(entry, str) else resolved.name
-        if isinstance(entry, str) and name in seen_names:
-            raise ValueError(f"duplicate idle policy: {name!r}")
-        seen_names.add(name)
+        if isinstance(entry, str):
+            if name in seen_names:
+                raise ValueError(f"duplicate idle policy: {name!r}")
+            seen_names.add(name)
         specs.append((entry, name))
     return specs
 

@@ -16,6 +16,7 @@ from elevator_bus import (
     ElevatorSummary,
     EventLog,
     FairCostDispatcher,
+    InvalidAssignmentError,
     Request,
     SimulationConfig,
     StayIdlePolicy,
@@ -163,6 +164,16 @@ def test_run_comparison_automatically_includes_custom_registered_dispatcher() ->
         dispatchers=[_HighestIdDispatcher(), _HighestIdDispatcher()],
     )
     assert [r.label for r in dup_res.runs] == ["highest_id_custom", "highest_id_custom #2"]
+
+    # Mixing an IdlePolicy instance with a registered name string is order-independent.
+    mixed_idle = run_comparison(
+        [Request(0, "p1", 1, 5)],
+        config=SimulationConfig(num_floors=6, num_elevators=2),
+        dispatchers=("round_robin",),
+        idle_policies=[StayIdlePolicy(), "stay"],
+    )
+    assert len(mixed_idle.runs) == 2
+    assert [r.label for r in mixed_idle.runs] == ["round_robin / stay", "round_robin / stay #2"]
 
 
 # ---------------------------------------------------------------------------
@@ -1000,3 +1011,53 @@ def test_cli_compare_module_subprocess_and_error_handling(
         err = capsys.readouterr().err
         assert expected_msg in err
         assert "Traceback" not in err
+
+    # Non-UTF-8 CSV fails cleanly as a CLI usage error.
+    bad_utf8 = tmp_path / "bad_utf8.csv"
+    bad_utf8.write_bytes(b"\xff\xfe\x00\x00")
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["compare", str(bad_utf8), "--output-dir", str(tmp_path / "bad_utf8_out")])
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "cannot read" in err and "Traceback" not in err
+
+    # Output path pointing to an existing regular file fails cleanly as a CLI error.
+    not_a_dir = tmp_path / "existing_file.txt"
+    not_a_dir.write_text("occupied", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(
+            [
+                "compare",
+                str(csv_path),
+                "--dispatchers",
+                "round_robin",
+                "--output-dir",
+                str(not_a_dir),
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "cannot write comparison outputs" in err and "Traceback" not in err
+
+    # A buggy custom dispatcher's InvalidAssignmentError propagates loudly (programming error).
+    class _BrokenDispatcher(Dispatcher):
+        name = "broken_invalid_assign"
+
+        def assign(self, request: Request, snapshot: SystemSnapshot) -> int:
+            return 999
+
+    register_dispatcher("broken_invalid_assign", _BrokenDispatcher)
+    try:
+        with pytest.raises(InvalidAssignmentError):
+            cli_main(
+                [
+                    "compare",
+                    str(csv_path),
+                    "--dispatchers",
+                    "broken_invalid_assign",
+                    "--output-dir",
+                    str(tmp_path / "broken_out"),
+                ]
+            )
+    finally:
+        unregister_dispatcher("broken_invalid_assign")

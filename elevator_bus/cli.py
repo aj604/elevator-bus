@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
 from collections.abc import Sequence
@@ -13,6 +14,7 @@ from elevator_bus import (
     BANKING_MODES,
     Dispatcher,
     FairCostDispatcher,
+    InvalidAssignmentError,
     RoundRobinDispatcher,
     SimulationConfig,
     StayIdlePolicy,
@@ -518,7 +520,7 @@ def _run_compare_cli(argv: Sequence[str]) -> int:
             requests: list[Any] = load_requests_csv(args.requests_csv)
         except OSError as exc:
             parser.error(f"cannot read {args.requests_csv}: {exc.strerror}")
-        except UnicodeDecodeError as exc:
+        except (UnicodeDecodeError, csv.Error) as exc:
             parser.error(f"cannot read {args.requests_csv}: {exc}")
     else:
         workload_kwargs: dict[str, Any] = {
@@ -548,10 +550,15 @@ def _run_compare_cli(argv: Sequence[str]) -> int:
             banking_modes=banking_modes,
             num_banks=args.num_banks,
         )
+    except InvalidAssignmentError:
+        raise
     except ValueError as exc:
         parser.error(str(exc))
 
-    write_comparison_outputs(result, args.output_dir, summary_path=args.summary_out)
+    try:
+        write_comparison_outputs(result, args.output_dir, summary_path=args.summary_out)
+    except OSError as exc:
+        parser.error(f"cannot write comparison outputs to {args.output_dir}: {exc}")
     print(format_comparison_table(result), end="")
     return 0
 
