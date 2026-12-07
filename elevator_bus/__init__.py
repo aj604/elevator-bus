@@ -6,7 +6,29 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
+from elevator_bus.comparison import (
+    BANKING_MODES,
+    ComparisonArtifacts,
+    ComparisonResult,
+    ComparisonRun,
+    aggregate_idle_share,
+    build_banking_served_floors,
+    format_comparison_table,
+    run_comparison,
+    write_comparison_outputs,
+)
+from elevator_bus.cost_dispatchers import (
+    CostBasedDispatcher,
+    FairCostDispatcher,
+    PassengerProjection,
+    rollout_car,
+)
 from elevator_bus.engine import InvalidAssignmentError, run_simulation
+from elevator_bus.idle_policies import (
+    AdaptiveIdlePolicy,
+    ReturnToLobbyIdlePolicy,
+    SpreadIdlePolicy,
+)
 from elevator_bus.io import (
     DistributionStats,
     ElevatorSummary,
@@ -34,6 +56,11 @@ from elevator_bus.models import (
     TickSnapshot,
     TimingConfig,
     serves_trip,
+)
+from elevator_bus.spatial import (
+    NearestCarDispatcher,
+    ZoneBasedDispatcher,
+    compute_balanced_bands,
 )
 from elevator_bus.strategies import (
     Dispatcher,
@@ -140,9 +167,15 @@ def simulate(
 
 
 __all__ = [
+    "AdaptiveIdlePolicy",
+    "BANKING_MODES",
     "BankLayout",
     "BoundingBox3D",
     "BuildingLayout",
+    "ComparisonArtifacts",
+    "ComparisonResult",
+    "ComparisonRun",
+    "CostBasedDispatcher",
     "Direction",
     "Dispatcher",
     "DistributionStats",
@@ -153,17 +186,22 @@ __all__ = [
     "ElevatorTickState",
     "EventLog",
     "EventType",
+    "FairCostDispatcher",
     "IdlePolicy",
     "InvalidAssignmentError",
+    "NearestCarDispatcher",
     "PassengerEvent",
+    "PassengerProjection",
     "PassengerSnapshot",
     "RejectedRow",
     "Request",
+    "ReturnToLobbyIdlePolicy",
     "RoundRobinDispatcher",
     "ShaftCoord",
     "ShaftLayout",
     "ShaftPosition",
     "SimulationConfig",
+    "SpreadIdlePolicy",
     "StayIdlePolicy",
     "SummaryStats",
     "SystemSnapshot",
@@ -171,12 +209,17 @@ __all__ = [
     "TimingConfig",
     "UnknownStrategyError",
     "WORKLOAD_GENERATORS",
+    "ZoneBasedDispatcher",
+    "aggregate_idle_share",
+    "build_banking_served_floors",
     "build_viewer_payload",
+    "compute_balanced_bands",
     "compute_building_layout",
     "compute_shaft_layout",
     "compute_summary",
     "create_dispatcher",
     "create_idle_policy",
+    "format_comparison_table",
     "format_positions_csv",
     "format_summary",
     "generate_down_peak",
@@ -191,11 +234,14 @@ __all__ = [
     "register_dispatcher",
     "register_idle_policy",
     "render_viewer_html",
+    "rollout_car",
+    "run_comparison",
     "run_simulation",
     "serves_trip",
     "simulate",
     "unregister_dispatcher",
     "unregister_idle_policy",
+    "write_comparison_outputs",
     "write_positions_csv",
     "write_summary",
     "write_viewer_html",
