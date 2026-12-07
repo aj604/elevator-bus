@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -62,6 +63,60 @@ def _parse_served_floors(raw: str) -> list[frozenset[int]]:
                     raise argparse.ArgumentTypeError(f"invalid floor {tok!r}") from exc
         result.append(frozenset(floors))
     return result
+
+
+def _parse_idle_prior_weights(raw: str) -> dict[int, float]:
+    """Parse floor prior weights from '1:4,6:2' pairs or a JSON object."""
+    text = raw.strip()
+    if not text:
+        raise argparse.ArgumentTypeError("idle-prior-weights cannot be empty")
+    if text.startswith("{"):
+        try:
+            pairs = json.loads(text, object_pairs_hook=list)
+        except json.JSONDecodeError as exc:
+            raise argparse.ArgumentTypeError(
+                f"invalid JSON for idle-prior-weights: {exc}"
+            ) from exc
+        weights: dict[int, float] = {}
+        for raw_floor, raw_weight in pairs:
+            try:
+                floor = int(raw_floor)
+            except (TypeError, ValueError) as exc:
+                raise argparse.ArgumentTypeError(
+                    f"invalid floor key {raw_floor!r} in idle-prior-weights"
+                ) from exc
+            if isinstance(raw_weight, bool) or not isinstance(raw_weight, (int, float)):
+                raise argparse.ArgumentTypeError(
+                    f"invalid weight {raw_weight!r} for floor {floor}"
+                )
+            if floor in weights:
+                raise argparse.ArgumentTypeError(
+                    f"duplicate floor {floor} in idle-prior-weights"
+                )
+            weights[floor] = float(raw_weight)
+        return weights
+
+    weights = {}
+    for entry in text.split(","):
+        item = entry.strip()
+        if not item or ":" not in item:
+            raise argparse.ArgumentTypeError(
+                f"expected 'floor:weight' entry in idle-prior-weights, got {entry!r}"
+            )
+        floor_s, weight_s = item.split(":", 1)
+        try:
+            floor = int(floor_s.strip())
+            weight = float(weight_s.strip())
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                f"invalid floor:weight pair {item!r} in idle-prior-weights"
+            ) from exc
+        if floor in weights:
+            raise argparse.ArgumentTypeError(
+                f"duplicate floor {floor} in idle-prior-weights"
+            )
+        weights[floor] = weight
+    return weights
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -153,6 +208,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Idle staging policy (default: {StayIdlePolicy.name})",
     )
     parser.add_argument(
+        "--idle-prior-weights",
+        type=_parse_idle_prior_weights,
+        default=None,
+        help="Floor prior weights for adaptive idle policy, e.g. '1:4,6:2' or '{\"1\": 4}'",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path("."),
@@ -201,6 +262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             starting_floors=tuple(args.starting_floors) if args.starting_floors is not None else None,
             served_floors=tuple(args.served_floors) if args.served_floors is not None else None,
+            idle_prior_weights=args.idle_prior_weights,
         )
     except ValueError as exc:
         parser.error(str(exc))

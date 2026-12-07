@@ -13,6 +13,11 @@ from elevator_bus.cost_dispatchers import (
     rollout_car,
 )
 from elevator_bus.engine import InvalidAssignmentError, run_simulation
+from elevator_bus.idle_policies import (
+    AdaptiveIdlePolicy,
+    ReturnToLobbyIdlePolicy,
+    SpreadIdlePolicy,
+)
 from elevator_bus.io import (
     DistributionStats,
     ElevatorSummary,
@@ -146,6 +151,7 @@ def simulate(
 
 
 __all__ = [
+    "AdaptiveIdlePolicy",
     "BoundingBox3D",
     "CostBasedDispatcher",
     "Direction",
@@ -166,10 +172,12 @@ __all__ = [
     "PassengerSnapshot",
     "RejectedRow",
     "Request",
+    "ReturnToLobbyIdlePolicy",
     "RoundRobinDispatcher",
     "ShaftLayout",
     "ShaftPosition",
     "SimulationConfig",
+    "SpreadIdlePolicy",
     "StayIdlePolicy",
     "SummaryStats",
     "SystemSnapshot",
