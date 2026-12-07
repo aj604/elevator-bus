@@ -248,9 +248,7 @@ def _equal_bands(num_floors: int, num_zones: int) -> tuple[frozenset[int], ...]:
 
 
 def _effective_direction(elevator: ElevatorSnapshot) -> Direction:
-    """Return IDLE for idle-eligible cars (including REPOSITIONING), else LOOK direction."""
-    if elevator.is_idle_eligible:
-        return Direction.IDLE
+    """Return the LOOK-resolved direction (IDLE when onboard and waiting are empty)."""
     return resolve_direction(
         LookState(
             floor=elevator.floor,

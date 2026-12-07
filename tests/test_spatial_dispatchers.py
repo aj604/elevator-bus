@@ -260,6 +260,19 @@ def test_compute_balanced_bands_floor_weights() -> None:
     assert bands_top[2] == frozenset({1, 40})
     assert len(bands_top[0]) > len(bands_top[1])
 
+    # Huge weight on the bottom floor bottlenecks bank 0, while the DP tie-breaker
+    # still balances the remaining upper banks (banks 1 and 2) against each other.
+    heavy_bot = {2: 100.0}
+    bands_bot = compute_balanced_bands(40, 3, floor_weights=heavy_bot)
+    _assert_valid_band_partition(bands_bot, 40, 3)
+    assert bands_bot[0] == frozenset({1, 2})
+    assert len(bands_bot[1]) > len(bands_bot[2])
+    upper_loads = [
+        _band_load(bands_bot[i], 1, num_floors=40, floor_weights=heavy_bot)
+        for i in (1, 2)
+    ]
+    assert max(upper_loads) / min(upper_loads) < 1.15
+
     # Lobby weight (floor 1) is accepted and ignored for non-lobby demand.
     with_lobby_weight = compute_balanced_bands(40, 3, floor_weights={1: 999.0})
     assert with_lobby_weight == baseline
