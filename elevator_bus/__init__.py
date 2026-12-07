@@ -41,6 +41,11 @@ from elevator_bus.models import (
     TimingConfig,
     serves_trip,
 )
+from elevator_bus.spatial import (
+    NearestCarDispatcher,
+    ZoneBasedDispatcher,
+    compute_balanced_bands,
+)
 from elevator_bus.strategies import (
     Dispatcher,
     IdlePolicy,
@@ -155,6 +160,7 @@ __all__ = [
     "FairCostDispatcher",
     "IdlePolicy",
     "InvalidAssignmentError",
+    "NearestCarDispatcher",
     "PassengerEvent",
     "PassengerProjection",
     "PassengerSnapshot",
@@ -171,7 +177,9 @@ __all__ = [
     "TimingConfig",
     "UnknownStrategyError",
     "WORKLOAD_GENERATORS",
+    "ZoneBasedDispatcher",
     "build_viewer_payload",
+    "compute_balanced_bands",
     "compute_shaft_layout",
     "compute_summary",
     "create_dispatcher",

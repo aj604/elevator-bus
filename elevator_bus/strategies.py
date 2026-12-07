@@ -242,3 +242,7 @@ def list_idle_policies() -> tuple[str, ...]:
 def resolve_idle_policy(value: IdlePolicy | str | None) -> IdlePolicy:
     """Resolve an idle policy instance, registered name, or default `StayIdlePolicy`."""
     return _IDLE_POLICY_REGISTRY.resolve(value, default_factory=StayIdlePolicy)
+
+
+# Import built-in spatial strategies so list_dispatchers() always sees them.
+from elevator_bus import spatial as _spatial  # noqa: E402, F401
