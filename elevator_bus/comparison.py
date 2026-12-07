@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from elevator_bus.cost_dispatchers import FairCostDispatcher
+from elevator_bus.cost_dispatchers import FairCostDispatcher, tune_fair_cost_dispatcher
 from elevator_bus.engine import run_simulation
 from elevator_bus.io import DistributionStats, SummaryStats, compute_summary, write_text
 from elevator_bus.models import EventLog, SimulationConfig, TimingConfig
@@ -184,8 +184,17 @@ def _spec_for_plain_entry(entry: Dispatcher | str) -> _DispatcherSpec:
     return _DispatcherSpec(target=entry, base_label=base_label)
 
 
-def _spec_for_fair(weight: float, exponent: float) -> _DispatcherSpec:
-    inst = FairCostDispatcher(fairness_weight=weight, fairness_exponent=exponent)
+def _spec_for_tuned_fair(
+    entry: Dispatcher | str,
+    *,
+    fairness_weight: float | None = None,
+    fairness_exponent: float | None = None,
+) -> _DispatcherSpec:
+    inst = tune_fair_cost_dispatcher(
+        entry,
+        fairness_weight=fairness_weight,
+        fairness_exponent=fairness_exponent,
+    )
     return _DispatcherSpec(
         target=inst,
         base_label=_format_fairness_label(inst.fairness_weight, inst.fairness_exponent),
@@ -202,7 +211,6 @@ def _build_dispatcher_specs(
 ) -> list[_DispatcherSpec]:
     if dispatchers is None:
         raw_entries: list[Dispatcher | str] = list(list_dispatchers())
-        explicit_dispatchers = False
     else:
         raw_entries = list(dispatchers)
         if not raw_entries:
@@ -213,30 +221,14 @@ def _build_dispatcher_specs(
                 if entry in seen_names:
                     raise ValueError(f"duplicate dispatcher: {entry!r}")
                 seen_names.add(entry)
-        explicit_dispatchers = True
 
-    resolved_exponent = (
-        FairCostDispatcher.DEFAULT_FAIRNESS_EXPONENT
-        if fairness_exponent is None
-        else fairness_exponent
-    )
     has_fair = any(_is_fair_cost_entry(entry) for entry in raw_entries)
 
     if fairness_weights is not None:
         weights_list = list(fairness_weights)
         if not weights_list:
             raise ValueError("fairness_weights cannot be empty")
-        sweep_specs: list[_DispatcherSpec] = []
-        seen_weights: set[float] = set()
-        for raw_w in weights_list:
-            spec = _spec_for_fair(raw_w, resolved_exponent)
-            assert spec.fairness_weight is not None
-            if spec.fairness_weight in seen_weights:
-                raise ValueError(f"duplicate fairness_weight: {spec.fairness_weight:g}")
-            seen_weights.add(spec.fairness_weight)
-            sweep_specs.append(spec)
-
-        if explicit_dispatchers and not has_fair:
+        if not has_fair:
             raise ValueError(
                 f"fairness_weights requires {FairCostDispatcher.name!r} in dispatchers"
             )
@@ -245,28 +237,33 @@ def _build_dispatcher_specs(
         expanded = False
         for entry in raw_entries:
             if _is_fair_cost_entry(entry):
+                sweep_specs: list[_DispatcherSpec] = []
+                seen_weights: set[float] = set()
+                for raw_w in weights_list:
+                    spec = _spec_for_tuned_fair(
+                        entry,
+                        fairness_weight=raw_w,
+                        fairness_exponent=fairness_exponent,
+                    )
+                    assert spec.fairness_weight is not None
+                    if spec.fairness_weight in seen_weights:
+                        raise ValueError(f"duplicate fairness_weight: {spec.fairness_weight:g}")
+                    seen_weights.add(spec.fairness_weight)
+                    sweep_specs.append(spec)
                 if not expanded:
                     specs.extend(sweep_specs)
                     expanded = True
             else:
                 specs.append(_spec_for_plain_entry(entry))
-        if not expanded:
-            specs.extend(sweep_specs)
         return specs
 
     if fairness_exponent is not None:
-        custom_fair = FairCostDispatcher(fairness_exponent=fairness_exponent)
-        if explicit_dispatchers and not has_fair:
+        if not has_fair:
             raise ValueError(
                 f"fairness_exponent requires {FairCostDispatcher.name!r} in dispatchers"
             )
         return [
-            _spec_for_fair(
-                entry.fairness_weight
-                if isinstance(entry, FairCostDispatcher)
-                else custom_fair.fairness_weight,
-                custom_fair.fairness_exponent,
-            )
+            _spec_for_tuned_fair(entry, fairness_exponent=fairness_exponent)
             if _is_fair_cost_entry(entry)
             else _spec_for_plain_entry(entry)
             for entry in raw_entries
@@ -288,7 +285,7 @@ def _build_idle_policy_specs(
     elif idle_policy is not None:
         raw = [idle_policy]
     else:
-        raw = [StayIdlePolicy.name]
+        raw = [StayIdlePolicy()]
 
     specs: list[tuple[IdlePolicy | str, str]] = []
     seen_names: set[str] = set()
@@ -552,6 +549,51 @@ def _make_unique_slug(label: str, used_lower: set[str]) -> str:
     return candidate
 
 
+def _paths_collide(a: Path, b: Path) -> bool:
+    """Return True if two planned artifact paths resolve to the same destination."""
+    ra = a.resolve()
+    rb = b.resolve()
+    return (
+        ra == rb
+        or (ra.parent == rb.parent and ra.name.lower() == rb.name.lower())
+        or (ra.exists() and rb.exists() and ra.samefile(rb))
+    )
+
+
+def _plan_comparison_outputs(
+    results: ComparisonResult | Sequence[ComparisonRun],
+    output_dir: str | Path,
+    *,
+    summary_path: str | Path | None = None,
+) -> ComparisonArtifacts:
+    """Plan and validate all comparison output paths before creating or writing any file."""
+    runs: Sequence[ComparisonRun] = (
+        results.runs if isinstance(results, ComparisonResult) else results
+    )
+    out_dir = Path(output_dir)
+    resolved_summary = (
+        Path(summary_path) if summary_path is not None else (out_dir / "comparison.txt")
+    )
+
+    if _paths_collide(resolved_summary, out_dir):
+        raise ValueError(
+            f"summary_path ({resolved_summary}) cannot match output_dir ({out_dir})"
+        )
+
+    used_lower: set[str] = set()
+    event_log_paths: dict[str, Path] = {}
+    for run in runs:
+        slug = _make_unique_slug(run.label, used_lower)
+        dest = out_dir / f"{slug}.json"
+        if _paths_collide(resolved_summary, dest):
+            raise ValueError(
+                f"summary_path ({resolved_summary}) collides with event log output path ({dest})"
+            )
+        event_log_paths[run.label] = dest
+
+    return ComparisonArtifacts(summary_path=resolved_summary, event_log_paths=event_log_paths)
+
+
 def write_comparison_outputs(
     results: ComparisonResult | Sequence[ComparisonRun],
     output_dir: str | Path,
@@ -559,19 +601,14 @@ def write_comparison_outputs(
     summary_path: str | Path | None = None,
 ) -> ComparisonArtifacts:
     """Write the comparison summary table and one EventLog JSON per run."""
-    runs: Sequence[ComparisonRun] = results.runs if isinstance(results, ComparisonResult) else results
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    runs: Sequence[ComparisonRun] = (
+        results.runs if isinstance(results, ComparisonResult) else results
+    )
+    artifacts = _plan_comparison_outputs(runs, output_dir, summary_path=summary_path)
 
-    resolved_summary = Path(summary_path) if summary_path is not None else (out_dir / "comparison.txt")
-    write_text(resolved_summary, format_comparison_table(runs))
-
-    used_lower: set[str] = set()
-    event_log_paths: dict[str, Path] = {}
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    write_text(artifacts.summary_path, format_comparison_table(runs))
     for run in runs:
-        slug = _make_unique_slug(run.label, used_lower)
-        dest = out_dir / f"{slug}.json"
-        write_text(dest, run.event_log.to_json(indent=2))
-        event_log_paths[run.label] = dest
+        write_text(artifacts.event_log_paths[run.label], run.event_log.to_json(indent=2))
 
-    return ComparisonArtifacts(summary_path=resolved_summary, event_log_paths=event_log_paths)
+    return artifacts

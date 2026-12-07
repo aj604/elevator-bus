@@ -15,7 +15,9 @@ from elevator_bus import (
     DistributionStats,
     ElevatorSummary,
     EventLog,
+    EventType,
     FairCostDispatcher,
+    IdlePolicy,
     InvalidAssignmentError,
     Request,
     SimulationConfig,
@@ -23,6 +25,7 @@ from elevator_bus import (
     SummaryStats,
     SystemSnapshot,
     TimingConfig,
+    UnknownStrategyError,
     aggregate_idle_share,
     build_banking_served_floors,
     compute_balanced_bands,
@@ -35,6 +38,7 @@ from elevator_bus import (
     register_dispatcher,
     register_idle_policy,
     run_comparison,
+    simulate,
     unregister_dispatcher,
     unregister_idle_policy,
     write_comparison_outputs,
@@ -1061,3 +1065,327 @@ def test_cli_compare_module_subprocess_and_error_handling(
             )
     finally:
         unregister_dispatcher("broken_invalid_assign")
+
+
+# ---------------------------------------------------------------------------
+# PR #21 review regressions (fair_cost override safety, implicit stay default,
+# artifact collision & input-destruction guards)
+# ---------------------------------------------------------------------------
+
+
+def test_fairness_tuning_rejects_custom_fair_cost_override_in_comparison_and_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class _AlwaysCar1(Dispatcher):
+        name = "fair_cost"
+
+        def assign(self, request: Request, snapshot: SystemSnapshot) -> int:
+            return 1
+
+    class _CustomFairSubclass(FairCostDispatcher):
+        def assign(self, request: Request, snapshot: SystemSnapshot) -> int:
+            return 1
+
+    reqs = [Request(0, "p1", 1, 4)]
+    cfg = SimulationConfig(num_floors=6, num_elevators=2, starting_floors=(1, 1))
+    csv_path = tmp_path / "one.csv"
+    csv_path.write_text("time,id,source,dest\n0,p1,1,4\n", encoding="utf-8")
+
+    # 1. Custom non-FairCostDispatcher override under "fair_cost".
+    register_dispatcher("fair_cost", _AlwaysCar1, replace=True)
+    try:
+        plain = run_comparison(reqs, config=cfg, dispatchers=("fair_cost",))
+        assigned_plain = [
+            ev.elevator_id
+            for ev in plain.runs[0].event_log.events
+            if ev.event_type is EventType.ASSIGNED
+        ]
+        assert assigned_plain == [1]
+
+        for kwargs in (
+            {"dispatchers": ("fair_cost",), "fairness_weights": [0.5]},
+            {"dispatchers": ("fair_cost",), "fairness_exponent": 2.0},
+            {"fairness_weights": [0.5]},
+            {"fairness_exponent": 2.0},
+        ):
+            with pytest.raises(ValueError, match="built-in FairCostDispatcher"):
+                run_comparison(reqs, config=cfg, **kwargs)  # type: ignore[arg-type]
+
+        # Single-run CLI: plain uses override (car 1), tuned options fail cleanly with exit 2.
+        plain_log = tmp_path / "plain.json"
+        assert (
+            cli_main(
+                [
+                    str(csv_path),
+                    "--floors",
+                    "6",
+                    "--elevators",
+                    "2",
+                    "--dispatcher",
+                    "fair_cost",
+                    "--output-dir",
+                    str(tmp_path / "single_plain"),
+                    "--event-log-out",
+                    str(plain_log),
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        reloaded = EventLog.from_json(plain_log.read_text(encoding="utf-8"))
+        assert [
+            ev.elevator_id for ev in reloaded.events if ev.event_type is EventType.ASSIGNED
+        ] == [1]
+
+        for flag, val in (("--fairness-weight", "0.5"), ("--fairness-exponent", "2.0")):
+            with pytest.raises(SystemExit) as exc_info:
+                cli_main(
+                    [
+                        str(csv_path),
+                        "--floors",
+                        "6",
+                        "--elevators",
+                        "2",
+                        "--dispatcher",
+                        "fair_cost",
+                        flag,
+                        val,
+                        "--output-dir",
+                        str(tmp_path / "single_err"),
+                    ]
+                )
+            assert exc_info.value.code == 2
+            err = capsys.readouterr().err
+            assert "built-in FairCostDispatcher" in err and "Traceback" not in err
+
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(
+                [
+                    "compare",
+                    str(csv_path),
+                    "--floors",
+                    "6",
+                    "--elevators",
+                    "2",
+                    "--dispatchers",
+                    "fair_cost",
+                    "--fairness-weights",
+                    "0.5",
+                    "--output-dir",
+                    str(tmp_path / "cmp_err"),
+                ]
+            )
+        assert exc_info.value.code == 2
+        err = capsys.readouterr().err
+        assert "built-in FairCostDispatcher" in err and "Traceback" not in err
+
+        # 2. Subclass of FairCostDispatcher is also rejected rather than silently downgraded.
+        register_dispatcher("fair_cost", _CustomFairSubclass, replace=True)
+        with pytest.raises(ValueError, match="built-in FairCostDispatcher"):
+            run_comparison(reqs, config=cfg, dispatchers=("fair_cost",), fairness_weights=[0.5])
+        with pytest.raises(ValueError, match="built-in FairCostDispatcher"):
+            run_comparison(
+                reqs, config=cfg, dispatchers=(_CustomFairSubclass(),), fairness_exponent=3.0
+            )
+
+        # 3. Registered factory returning exact built-in FairCostDispatcher preserves custom default weight.
+        register_dispatcher(
+            "fair_cost", lambda: FairCostDispatcher(fairness_weight=3.0), replace=True
+        )
+        res_tuned = run_comparison(
+            reqs, config=cfg, dispatchers=("fair_cost",), fairness_exponent=3.0
+        )
+        assert res_tuned.runs[0].fairness_weight == 3.0
+        assert res_tuned.runs[0].fairness_exponent == 3.0
+
+        # 4. Unregistered fair_cost with default dispatchers=None rejects tuning options cleanly.
+        unregister_dispatcher("fair_cost")
+        with pytest.raises(ValueError, match="fairness_weights requires 'fair_cost'"):
+            run_comparison(reqs, config=cfg, fairness_weights=[0.5])
+        with pytest.raises(ValueError, match="fairness_exponent requires 'fair_cost'"):
+            run_comparison(reqs, config=cfg, fairness_exponent=3.0)
+    finally:
+        register_dispatcher("fair_cost", FairCostDispatcher, replace=True)
+
+
+def test_run_comparison_implicit_default_idle_policy_bypasses_stay_registry_override() -> None:
+    class _StageToFloor4(IdlePolicy):
+        name = "stay"
+
+        def choose_targets(self, snapshot: SystemSnapshot) -> dict[int, int | None]:
+            return {e.id: 4 for e in snapshot.elevators if e.is_idle_eligible}
+
+    reqs = [Request(5, "p1", 1, 6)]
+    cfg = SimulationConfig(num_floors=6, num_elevators=1, starting_floors=(1,))
+
+    register_idle_policy("stay", _StageToFloor4, replace=True)
+    try:
+        single_log = simulate(reqs, config=cfg, dispatcher="round_robin")
+        single_board = next(
+            ev.tick for ev in single_log.events if ev.event_type is EventType.BOARDED
+        )
+        assert single_board == 7
+
+        # Implicit default in run_comparison matches simulate() (boards at tick 7, not 10).
+        implicit_res = run_comparison(reqs, config=cfg, dispatchers=("round_robin",))
+        implicit_board = next(
+            ev.tick
+            for ev in implicit_res.runs[0].event_log.events
+            if ev.event_type is EventType.BOARDED
+        )
+        assert implicit_board == 7
+        assert implicit_res.runs[0].idle_policy_name == "stay"
+
+        # Explicit "stay" name still resolves via the registry (boards at tick 10).
+        explicit_res = run_comparison(
+            reqs, config=cfg, dispatchers=("round_robin",), idle_policy="stay"
+        )
+        explicit_board = next(
+            ev.tick
+            for ev in explicit_res.runs[0].event_log.events
+            if ev.event_type is EventType.BOARDED
+        )
+        assert explicit_board == 10
+
+        # Unregistering "stay" still allows implicit default, while explicit "stay" raises.
+        unregister_idle_policy("stay")
+        unreg_res = run_comparison(reqs, config=cfg, dispatchers=("round_robin",))
+        assert unreg_res.runs[0].idle_policy_name == "stay"
+        with pytest.raises(UnknownStrategyError):
+            run_comparison(reqs, config=cfg, dispatchers=("round_robin",), idle_policy="stay")
+    finally:
+        register_idle_policy("stay", StayIdlePolicy, replace=True)
+
+
+def test_comparison_output_collision_and_input_destruction_guards(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    csv_path = tmp_path / "requests.csv"
+    csv_path.write_text(SAMPLE_CSV, encoding="utf-8")
+
+    result = run_comparison(
+        [Request(0, "p1", 1, 4)],
+        config=SimulationConfig(num_floors=5, num_elevators=2),
+        dispatchers=("round_robin",),
+    )
+
+    # 1. Programmatic write_comparison_outputs rejects summary colliding with an EventLog path
+    # BEFORE creating output_dir or writing anything.
+    out_dir = tmp_path / "no_create_out"
+    with pytest.raises(ValueError, match="collides with event log"):
+        write_comparison_outputs(result, out_dir, summary_path=out_dir / "round_robin.json")
+    assert not out_dir.exists()
+
+    # Case-insensitive filename collision inside the same output_dir is also rejected.
+    with pytest.raises(ValueError, match="collides with event log"):
+        write_comparison_outputs(result, out_dir, summary_path=out_dir / "ROUND_ROBIN.JSON")
+    assert not out_dir.exists()
+
+    # summary_path matching output_dir itself is rejected cleanly.
+    with pytest.raises(ValueError, match="cannot match output_dir"):
+        write_comparison_outputs(result, out_dir, summary_path=out_dir)
+    assert not out_dir.exists()
+
+    # 2. CLI compare rejects --summary-out colliding with a planned EventLog path.
+    cli_out = tmp_path / "cli_collide"
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(
+            [
+                "compare",
+                str(csv_path),
+                "--dispatchers",
+                "round_robin",
+                "--output-dir",
+                str(cli_out),
+                "--summary-out",
+                str(cli_out / "round_robin.json"),
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "collides" in err and "Traceback" not in err
+    assert not cli_out.exists()
+
+    # 3. CLI compare rejects --summary-out aliasing the input CSV (direct, relative .., symlink, hardlink).
+    symlink_csv = tmp_path / "link_requests.csv"
+    symlink_csv.symlink_to(csv_path)
+    hardlink_csv = tmp_path / "hard_requests.csv"
+    hardlink_csv.hardlink_to(csv_path)
+    sub_dir = tmp_path / "sub"
+    sub_dir.mkdir()
+    rel_alias = sub_dir / ".." / "requests.csv"
+
+    for summary_alias in (csv_path, rel_alias, symlink_csv, hardlink_csv):
+        guard_out = tmp_path / f"guard_{summary_alias.name}"
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(
+                [
+                    "compare",
+                    str(csv_path),
+                    "--dispatchers",
+                    "round_robin",
+                    "--output-dir",
+                    str(guard_out),
+                    "--summary-out",
+                    str(summary_alias),
+                ]
+            )
+        assert exc_info.value.code == 2
+        err = capsys.readouterr().err
+        assert "would overwrite input file" in err and "Traceback" not in err
+        assert csv_path.read_text(encoding="utf-8") == SAMPLE_CSV
+        assert not guard_out.exists()
+
+    # 4. CLI compare rejects an EventLog output path aliasing the input CSV file.
+    named_like_log = tmp_path / "log_dir" / "round_robin.json"
+    named_like_log.parent.mkdir()
+    named_like_log.write_text(SAMPLE_CSV, encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(
+            [
+                "compare",
+                str(named_like_log),
+                "--dispatchers",
+                "round_robin",
+                "--output-dir",
+                str(named_like_log.parent),
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "would overwrite input file" in err and "Traceback" not in err
+    assert named_like_log.read_text(encoding="utf-8") == SAMPLE_CSV
+    assert not (named_like_log.parent / "comparison.txt").exists()
+
+    # 5. Single-run CLI also rejects input aliasing and output-to-output collisions before writing.
+    single_guard = tmp_path / "single_guard"
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(
+            [
+                str(csv_path),
+                "--output-dir",
+                str(single_guard),
+                "--summary-out",
+                str(csv_path),
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "would overwrite input file" in err and "Traceback" not in err
+    assert csv_path.read_text(encoding="utf-8") == SAMPLE_CSV
+    assert not single_guard.exists()
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(
+            [
+                str(csv_path),
+                "--positions-out",
+                str(single_guard / "same.out"),
+                "--summary-out",
+                str(single_guard / "same.out"),
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "collides" in err and "Traceback" not in err
+    assert not single_guard.exists()

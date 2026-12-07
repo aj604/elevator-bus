@@ -31,7 +31,7 @@ from elevator_bus import (
     simulate,
 )
 from elevator_bus.cli import build_parser, main as cli_main
-from elevator_bus.spatial import _up_peak_rtt
+from elevator_bus.spatial import _reconstruct_band_bounds, _up_peak_rtt
 from tests.test_engine import assert_log_invariants
 
 
@@ -971,3 +971,184 @@ def test_cli_supports_spatial_dispatchers_deterministically(
     assert (sub_out / "positions.csv").read_text(encoding="utf-8") == (
         out1 / "positions.csv"
     ).read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# PR #21 review regressions (DP tie-break, overflow, (40, 6) reconciliation,
+# nearest_car turnaround check)
+# ---------------------------------------------------------------------------
+
+
+def test_compute_balanced_bands_two_pass_dp_preserves_sum_of_squares_tie_break() -> None:
+    # Later bottleneck at floor 6 (weight 3 -> load 80.4) hides a higher prefix peak;
+    # cuts (3, 5) achieve the same peak 80.4 with strictly lower sum of squares than (4, 5).
+    weights = {5: 2.0, 6: 3.0}
+    bands = compute_balanced_bands(6, 3, floor_weights=weights)
+    _assert_valid_band_partition(bands, 6, 3)
+    assert bands == (frozenset({1, 2, 3}), frozenset({1, 4, 5}), frozenset({1, 6}))
+
+    # Cross-check against brute-force enumeration of all contiguous 3-bank partitions of 2..6.
+    best_obj: tuple[float, float] | None = None
+    best_partition: tuple[frozenset[int], ...] | None = None
+    for c1 in range(2, 5):
+        for c2 in range(c1 + 1, 6):
+            cand = (
+                frozenset((1, *range(2, c1 + 1))),
+                frozenset((1, *range(c1 + 1, c2 + 1))),
+                frozenset((1, *range(c2 + 1, 7))),
+            )
+            loads = [_band_load(b, 1, num_floors=6, floor_weights=weights) for b in cand]
+            obj = (max(loads), sum(x * x for x in loads))
+            if best_obj is None or obj < best_obj:
+                best_obj = obj
+                best_partition = cand
+    assert bands == best_partition
+
+    # Pass 2 must enforce the optimal_peak cap: for (11, 2), pure sum-of-squares favors [5, 5]
+    # (peak ~209.2, sum_sq ~69113), while minimax peak favors [6, 4] (peak ~205.6, sum_sq ~69416).
+    bands_11_2 = compute_balanced_bands(11, 2)
+    assert [len(b) - 1 for b in bands_11_2] == [6, 4]
+
+
+def test_compute_balanced_bands_normalizes_extreme_weights_and_guards_backtrack() -> None:
+    # Single huge finite weight must not overflow squared loads or produce floor 0 / empty banks.
+    huge_single = compute_balanced_bands(4, 2, floor_weights={2: 1e308})
+    _assert_valid_band_partition(huge_single, 4, 2)
+    assert huge_single == (frozenset({1, 2}), frozenset({1, 3, 4}))
+
+    # Multiple huge finite weights must not overflow math.fsum and must match unweighted baseline.
+    baseline = compute_balanced_bands(4, 2)
+    huge_all = compute_balanced_bands(4, 2, floor_weights={2: 1e308, 3: 1e308, 4: 1e308})
+    assert huge_all == baseline
+
+    # Subnormal tiny positive weights normalize cleanly without underflow.
+    tiny_all = compute_balanced_bands(4, 2, floor_weights={2: 1e-320, 3: 1e-320, 4: 1e-320})
+    assert tiny_all == baseline
+
+    # Huge finite timing (~1e200 load) would overflow raw load*load without Pass-2 peak normalization.
+    huge_timing = compute_balanced_bands(4, 2, timing=TimingConfig(door_open_ticks=10**200))
+    _assert_valid_band_partition(huge_timing, 4, 2)
+
+    # Non-finite bank loads (e.g., extreme timing overflow) raise ValueError cleanly.
+    with pytest.raises(ValueError, match="finite balanced band loads"):
+        compute_balanced_bands(4, 2, timing=TimingConfig(door_open_ticks=10**308))
+
+    # Backtrack guard rejects corrupted -1 or out-of-range predecessors instead of returning invalid bands.
+    inf = float("inf")
+    corrupt_dp = [[(inf, -1)] * 5 for _ in range(3)]
+    with pytest.raises(RuntimeError, match="Failed to reconstruct valid band partition"):
+        _reconstruct_band_bounds(corrupt_dp, num_floors=4, num_banks=2)
+
+    corrupt_first = [[(inf, -1)] * 5 for _ in range(3)]
+    corrupt_first[2][4] = (1.0, 2)
+    corrupt_first[1][2] = (1.0, 0)  # k=1 must terminate at prev=1
+    with pytest.raises(RuntimeError, match="Failed to reconstruct valid band partition"):
+        _reconstruct_band_bounds(corrupt_first, num_floors=4, num_banks=2)
+
+
+def test_compute_balanced_bands_40_floors_6_banks_unconstrained_optimum() -> None:
+    # Unconstrained RTT minimax optimum for (40, 6) yields [11, 8, 6, 5, 5, 4]:
+    # monotonically non-increasing with lower bank > upper bank and strictly better peak
+    # than forcing strict decrease [9, 8, 7, 6, 5, 4].
+    bands = compute_balanced_bands(40, 6)
+    _assert_valid_band_partition(bands, 40, 6)
+    sizes = [len(b) - 1 for b in bands]
+    assert sizes == [11, 8, 6, 5, 5, 4]
+    assert all(a >= b for a, b in zip(sizes, sizes[1:]))
+    assert sizes[0] > sizes[-1]
+
+    unconstrained_peak = max(_band_load(b, 1, num_floors=40) for b in bands)
+    strict_sizes = [9, 8, 7, 6, 5, 4]
+    strict_bands = []
+    lo = 2
+    for sz in strict_sizes:
+        strict_bands.append(frozenset((1, *range(lo, lo + sz))))
+        lo += sz
+    strict_peak = max(_band_load(b, 1, num_floors=40) for b in strict_bands)
+    assert unconstrained_peak < strict_peak
+
+
+def test_nearest_car_turnaround_at_source_considers_candidate_request() -> None:
+    # Exact turnaround scenario: at t=7, car 0 arrives at floor 5 (MOVING UP) with p1 alighting
+    # at 5 and p2 waiting at 3->1; p3 (5->9) keeps car 0 continuing UP and boards at tick 10.
+    cfg = SimulationConfig(
+        num_floors=10,
+        num_elevators=2,
+        starting_floors=(1, 8),
+        served_floors=(frozenset({1, 3, 5, 9}), frozenset({5, 8, 9})),
+    )
+    log = simulate(
+        [(0, "p1", 1, 5), (3, "p2", 3, 1), (7, "p3", 5, 9)],
+        config=cfg,
+        dispatcher="nearest_car",
+    )
+    assert_log_invariants(log)
+    assert _assigned_map(log)["p3"] == 0
+    board_tick = next(
+        ev.tick
+        for ev in log.events
+        if ev.event_type is EventType.BOARDED and ev.passenger_id == "p3"
+    )
+    assert board_tick == 10
+
+    # Same turnaround when the request arrives mid-OPENING or mid-ALIGHTING at floor 5.
+    disp = NearestCarDispatcher()
+    req_up = Request(time=8, id="p3", source=5, dest=9)
+    for door_state in (DoorState.MOVING, DoorState.OPENING, DoorState.ALIGHTING):
+        snap = _make_snapshot(
+            (
+                _make_elevator(
+                    0,
+                    5,
+                    direction=Direction.UP,
+                    door_state=door_state,
+                    served_floors=frozenset({1, 3, 5, 9}),
+                    onboard=(PassengerSnapshot("p1", 0, 1, 5, board_tick=2),),
+                    waiting=(PassengerSnapshot("p2", 3, 3, 1),),
+                ),
+                _make_elevator(
+                    1,
+                    8,
+                    direction=Direction.IDLE,
+                    door_state=DoorState.IDLE,
+                    served_floors=frozenset({5, 8, 9}),
+                ),
+            )
+        )
+        assert disp.assign(req_up, snap) == 0
+
+    # If car 0 still has an onward UP rider (dest=9) at floor 5, a DOWN request (5->1)
+    # cannot board during this stop, so idle car 1 wins.
+    req_down = Request(time=8, id="p_down", source=5, dest=1)
+    snap_non_reversing = _make_snapshot(
+        (
+            _make_elevator(
+                0,
+                5,
+                direction=Direction.UP,
+                door_state=DoorState.MOVING,
+                onboard=(
+                    PassengerSnapshot("p1", 0, 1, 5, board_tick=2),
+                    PassengerSnapshot("p_onward", 0, 1, 9, board_tick=3),
+                ),
+            ),
+            _make_elevator(1, 8, direction=Direction.IDLE, door_state=DoorState.IDLE),
+        )
+    )
+    assert disp.assign(req_down, snap_non_reversing) == 1
+
+    # An IDLE-direction car finishing an alighting drop-off at floor 5 ignores that
+    # alighting passenger when resolving departure direction for a DOWN candidate (5->1).
+    snap_idle_alighting = _make_snapshot(
+        (
+            _make_elevator(
+                0,
+                5,
+                direction=Direction.IDLE,
+                door_state=DoorState.ALIGHTING,
+                onboard=(PassengerSnapshot("p1", 0, 1, 5, board_tick=2),),
+            ),
+            _make_elevator(1, 8, direction=Direction.IDLE, door_state=DoorState.IDLE),
+        )
+    )
+    assert disp.assign(req_down, snap_idle_alighting) == 0

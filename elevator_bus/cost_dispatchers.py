@@ -16,7 +16,7 @@ from elevator_bus.models import (
     SystemSnapshot,
     TimingConfig,
 )
-from elevator_bus.strategies import Dispatcher
+from elevator_bus.strategies import Dispatcher, resolve_dispatcher
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,15 +287,23 @@ def rollout_car(
     return projections
 
 
-def _marginal_objective(
+@dataclass(frozen=True, slots=True)
+class _CandidateMetrics:
+    """Marginal total-time delta and net wait-time change counts for one elevator."""
+
+    elevator_id: int
+    marginal_total: int
+    wait_counts: dict[int, int]
+
+
+def _candidate_metrics(
     elevator: ElevatorSnapshot,
     request: Request,
     snapshot: SystemSnapshot,
     *,
-    fairness_weight: float,
-    fairness_exponent: float,
-) -> int | float:
-    """Compute marginal objective delta of assigning `request` to `elevator`."""
+    include_waits: bool,
+) -> _CandidateMetrics:
+    """Compute exact marginal total-time delta and wait-time change counts for `elevator`."""
     base = rollout_car(elevator, current_tick=snapshot.tick, timing=snapshot.timing)
     after = rollout_car(
         elevator, current_tick=snapshot.tick, timing=snapshot.timing, extra_request=request
@@ -306,27 +314,93 @@ def _marginal_objective(
     for pid, base_proj in base.items():
         marginal_total += after[pid].alight_tick - base_proj.alight_tick
 
+    wait_counts: dict[int, int] = {}
+    if include_waits:
+        if new_proj.wait_time > 0:
+            wait_counts[new_proj.wait_time] = 1
+        for pid, base_proj in base.items():
+            w_after, w_base = after[pid].wait_time, base_proj.wait_time
+            if w_after != w_base:
+                if w_after > 0:
+                    wait_counts[w_after] = wait_counts.get(w_after, 0) + 1
+                if w_base > 0:
+                    wait_counts[w_base] = wait_counts.get(w_base, 0) - 1
+        wait_counts = {w: c for w, c in wait_counts.items() if c != 0}
+
+    return _CandidateMetrics(elevator.id, marginal_total, wait_counts)
+
+
+def _sign(value: int) -> int:
+    return -1 if value < 0 else (1 if value > 0 else 0)
+
+
+def _compare_candidates(
+    a: _CandidateMetrics,
+    b: _CandidateMetrics,
+    *,
+    num_floors: int,
+    fairness_weight: float,
+    fairness_exponent: float,
+) -> int:
+    """Compare candidate objectives J(a) vs J(b) without float overflow.
+
+    Returns -1 if J(a) < J(b), +1 if J(a) > J(b), and 0 on a tie.
+    """
+    diff_total = a.marginal_total - b.marginal_total
     if fairness_weight == 0.0:
-        return marginal_total
+        return _sign(diff_total)
 
-    scale = snapshot.num_floors ** (fairness_exponent - 1.0)
-    if fairness_exponent == 2.0:
-        w_new = new_proj.wait_time
-        delta_wait_pow: int | float = w_new * w_new
-        for pid, base_proj in base.items():
-            w_after, w_base = after[pid].wait_time, base_proj.wait_time
-            if w_after != w_base:
-                delta_wait_pow += w_after * w_after - w_base * w_base
-    else:
-        delta_wait_pow = float(new_proj.wait_time) ** fairness_exponent
-        for pid, base_proj in base.items():
-            w_after, w_base = after[pid].wait_time, base_proj.wait_time
-            if w_after != w_base:
-                delta_wait_pow += (float(w_after) ** fairness_exponent) - (
-                    float(w_base) ** fairness_exponent
-                )
+    diff_counts: dict[int, int] = dict(a.wait_counts)
+    for w, count in b.wait_counts.items():
+        updated = diff_counts.get(w, 0) - count
+        if updated:
+            diff_counts[w] = updated
+        else:
+            diff_counts.pop(w, None)
 
-    return marginal_total + fairness_weight * (delta_wait_pow / scale)
+    if not diff_counts:
+        return _sign(diff_total)
+
+    if fairness_exponent == 1.0 or fairness_exponent == 2.0:
+        exp_int = int(fairness_exponent)
+        delta_pow = sum(count * (w**exp_int) for w, count in diff_counts.items())
+        if delta_pow == 0:
+            return _sign(diff_total)
+        pen_sign = 1 if delta_pow > 0 else -1
+        if diff_total == 0 or (diff_total > 0) == (pen_sign > 0):
+            return pen_sign
+        scale = 1 if exp_int == 1 else num_floors
+        ratio = (abs(diff_total) * scale) / abs(delta_pow)
+        if ratio < fairness_weight:
+            return pen_sign
+        if ratio > fairness_weight:
+            return -pen_sign
+        return 0
+
+    max_wait = max(diff_counts)
+    scaled_diff = math.fsum(
+        count * (1.0 if w == max_wait else (w / max_wait) ** fairness_exponent)
+        for w, count in diff_counts.items()
+    )
+    if scaled_diff == 0.0:
+        return _sign(diff_total)
+
+    pen_sign = 1 if scaled_diff > 0.0 else -1
+    if diff_total == 0 or (diff_total > 0) == (pen_sign > 0):
+        return pen_sign
+
+    log_total = math.log(abs(diff_total))
+    log_penalty = (
+        math.log(fairness_weight)
+        + math.log(num_floors)
+        + fairness_exponent * math.log(max_wait / num_floors)
+        + math.log(abs(scaled_diff))
+    )
+    if log_total < log_penalty:
+        return pen_sign
+    if log_total > log_penalty:
+        return -pen_sign
+    return 0
 
 
 def _select_best_elevator(
@@ -336,25 +410,34 @@ def _select_best_elevator(
     fairness_weight: float,
     fairness_exponent: float,
 ) -> int:
-    best_id: int | None = None
-    best_cost: int | float | None = None
+    best: _CandidateMetrics | None = None
+    include_waits = fairness_weight > 0.0
 
     for elevator in snapshot.elevators:
         if not elevator.serves(request.source, request.dest):
             continue
-        cost = _marginal_objective(
+        cand = _candidate_metrics(
             elevator,
             request,
             snapshot,
+            include_waits=include_waits,
+        )
+        if best is None:
+            best = cand
+            continue
+        cmp = _compare_candidates(
+            cand,
+            best,
+            num_floors=snapshot.num_floors,
             fairness_weight=fairness_weight,
             fairness_exponent=fairness_exponent,
         )
-        if best_cost is None or best_id is None or (cost, elevator.id) < (best_cost, best_id):
-            best_cost, best_id = cost, elevator.id
+        if cmp < 0 or (cmp == 0 and cand.elevator_id < best.elevator_id):
+            best = cand
 
-    if best_id is None:
+    if best is None:
         raise ValueError(f"No elevator serves both {request.source} and {request.dest}")
-    return best_id
+    return best.elevator_id
 
 
 def _validate_fairness_param(name: str, value: float, *, minimum: float) -> float:
@@ -413,3 +496,27 @@ class FairCostDispatcher(Dispatcher):
             fairness_weight=self._fairness_weight,
             fairness_exponent=self._fairness_exponent,
         )
+
+
+def tune_fair_cost_dispatcher(
+    entry: Dispatcher | str,
+    *,
+    fairness_weight: float | None = None,
+    fairness_exponent: float | None = None,
+) -> FairCostDispatcher:
+    """Resolve `entry` and return a tuned built-in FairCostDispatcher, or raise ValueError."""
+    resolved = resolve_dispatcher(entry)
+    if type(resolved) is not FairCostDispatcher:
+        label = repr(entry) if isinstance(entry, str) else type(resolved).__name__
+        raise ValueError(
+            f"Fairness tuning options require the built-in FairCostDispatcher, "
+            f"but {label} resolved to {type(resolved).__name__}"
+        )
+    return FairCostDispatcher(
+        fairness_weight=(
+            resolved.fairness_weight if fairness_weight is None else fairness_weight
+        ),
+        fairness_exponent=(
+            resolved.fairness_exponent if fairness_exponent is None else fairness_exponent
+        ),
+    )

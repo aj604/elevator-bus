@@ -694,3 +694,115 @@ def test_cli_fairness_flag_errors_have_no_traceback(
         capture_output=True, text=True, check=False,
     )
     assert proc.returncode == 2 and "Traceback" not in proc.stderr and "fairness_weight" in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# PR #21 review regressions (overflow-safe fairness exponent & weight scaling)
+# ---------------------------------------------------------------------------
+
+
+def test_fair_cost_large_exponent_does_not_overflow(tmp_path: Path) -> None:
+    # Exact CLI repro: num_floors=100, fairness_exponent=200 must not raise OverflowError.
+    csv_path = tmp_path / "single.csv"
+    csv_path.write_text("time,id,source,dest\n0,p,2,3\n", encoding="utf-8")
+    out_dir = tmp_path / "out_exp200"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "elevator_bus",
+            str(csv_path),
+            "--floors",
+            "100",
+            "--elevators",
+            "1",
+            "--dispatcher",
+            "fair_cost",
+            "--fairness-exponent",
+            "200",
+            "--output-dir",
+            str(out_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    # Multi-car comparison where wait > num_floors and (w / N)**alpha would overflow float64:
+    # Car 0 has wait=20 > N=10 (20/10 = 2.0, 2**2000 overflows float64!), Car 1 has wait=15.
+    timing = TimingConfig(door_open_ticks=1, transfer_ticks_per_passenger=0, door_close_ticks=1)
+    p_old = PassengerSnapshot("p_old", request_tick=0, source=8, dest=1)
+    req = Request(time=10, id="p_new", source=2, dest=3)
+    snap = SystemSnapshot(
+        tick=10,
+        num_floors=10,
+        timing=timing,
+        elevators=(
+            _car(0, floor=1, direction=Direction.UP, door_state=DoorState.MOVING, waiting=(p_old,)),
+            _car(1, floor=9),
+        ),
+        revealed_requests=(req,),
+    )
+    # Car 0 increases p_old's wait from 18 to 22 (max_wait=22 > N=10), Car 1 gives wait=8.
+    # At alpha=2000, (22/10)^2000 would overflow float64, yet Car 1 has far lower penalty and wins.
+    assert FairCostDispatcher(fairness_weight=1.0, fairness_exponent=2000.0).assign(req, snap) == 1
+
+    # When max_wait < N and alpha=2000, penalty is astronomically tiny so marginal_total wins:
+    # Same cars, but N=100 -> max_wait=22 < 100 -> Car 0 has lower marginal_total (9 vs 11) and wins.
+    snap_tall = SystemSnapshot(
+        tick=10,
+        num_floors=100,
+        timing=timing,
+        elevators=(
+            _car(0, floor=1, direction=Direction.UP, door_state=DoorState.MOVING, waiting=(p_old,)),
+            _car(1, floor=9),
+        ),
+        revealed_requests=(req,),
+    )
+    assert FairCostDispatcher(fairness_weight=1.0, fairness_exponent=2000.0).assign(req, snap_tall) == 0
+
+
+def test_fair_cost_extreme_weight_uses_overflow_safe_comparison() -> None:
+    # Exact repro: FairCostDispatcher(1.5e308) must pick car 1 (boards at 4, alights at 8),
+    # matching FairCostDispatcher(1e307), rather than overflowing both cars to inf == inf.
+    cfg = SimulationConfig(10, 2, 4, starting_floors=(1, 3))
+    log_huge = simulate([(0, "p", 5, 6)], config=cfg, dispatcher=FairCostDispatcher(1.5e308))
+    log_ref = simulate([(0, "p", 5, 6)], config=cfg, dispatcher=FairCostDispatcher(1e307))
+    assert_log_invariants(log_huge)
+    assert _assignments(log_huge) == {"p": 1}
+    assert _passenger_ticks(log_huge)["p"] == (4, 8)
+    assert _passenger_ticks(log_huge) == _passenger_ticks(log_ref)
+
+    # Opposite-sign trade-off (Car 0 has lower marginal_total, Car 1 has lower wait penalty)
+    # across alpha=1, alpha=2, and alpha=3 with weight=1.5e308.
+    timing = TimingConfig(door_open_ticks=1, transfer_ticks_per_passenger=0, door_close_ticks=1)
+    p_old = PassengerSnapshot("p_old", request_tick=0, source=8, dest=1)
+    req = Request(time=10, id="p_new", source=2, dest=3)
+    snap = SystemSnapshot(
+        tick=10,
+        num_floors=10,
+        timing=timing,
+        elevators=(
+            _car(0, floor=1, direction=Direction.UP, door_state=DoorState.MOVING, waiting=(p_old,)),
+            _car(1, floor=9),
+        ),
+        revealed_requests=(req,),
+    )
+    # alpha=1: Car 0 has lower wait sum (6 vs 8) AND lower total (9 vs 11) -> Car 0 wins.
+    assert FairCostDispatcher(1.5e308, 1.0).assign(req, snap) == 0
+    # alpha=2 and alpha=3: Car 1 has strictly lower convex wait penalty -> Car 1 wins.
+    assert FairCostDispatcher(1.5e308, 2.0).assign(req, snap) == 1
+    assert FairCostDispatcher(1.5e308, 3.0).assign(req, snap) == 1
+
+    # Exact wait-penalty tie under huge weight still breaks cleanly by marginal_total / lowest id.
+    tie_req = Request(time=0, id="p_tie", source=5, dest=6)
+    tie_snap = SystemSnapshot(
+        tick=0,
+        num_floors=10,
+        timing=timing,
+        elevators=(_car(1, floor=3), _car(0, floor=7)),  # equal distance 2 -> tie -> lowest id 0
+        revealed_requests=(tie_req,),
+    )
+    assert FairCostDispatcher(1.5e308, 2.0).assign(tie_req, tie_snap) == 0
+    assert FairCostDispatcher(1.5e308, 3.0).assign(tie_req, tie_snap) == 0

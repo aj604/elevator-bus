@@ -11,6 +11,7 @@ from elevator_bus.models import (
     Direction,
     DoorState,
     ElevatorSnapshot,
+    PassengerSnapshot,
     Request,
     SimulationConfig,
     SystemSnapshot,
@@ -110,6 +111,26 @@ def _up_peak_rtt(
     )
 
 
+def _reconstruct_band_bounds(
+    sq_dp: Sequence[Sequence[tuple[float, int]]],
+    num_floors: int,
+    num_banks: int,
+) -> list[tuple[int, int]]:
+    """Backtrack bank `(lo, hi)` floor bounds from Pass-2 DP table, rejecting invalid predecessors."""
+    bounds: list[tuple[int, int]] = []
+    cur = num_floors
+    for k in range(num_banks, 0, -1):
+        prev = sq_dp[k][cur][1]
+        if (k == 1 and prev != 1) or (k > 1 and (prev < k or prev >= cur)):
+            raise RuntimeError(
+                f"Failed to reconstruct valid band partition at bank {k} (cur={cur}, prev={prev})"
+            )
+        bounds.append((prev + 1, cur))
+        cur = prev
+    bounds.reverse()
+    return bounds
+
+
 def compute_balanced_bands(
     num_floors: int,
     num_banks: int,
@@ -127,8 +148,12 @@ def compute_balanced_bands(
     Band boundaries minimise the bottleneck per-car load
     ``demand(bank) * RTT(bank) / cars(bank)`` (breaking ties by sum of squared
     bank loads) using standard up-peak expected stops and highest-reversal-floor
-    formulas. Lower banks therefore serve more floors (short RTT) and upper banks
-    serve fewer floors (longer express shaft runs).
+    formulas. Under uniform floor weights and equal cars per bank, the
+    unconstrained minimax optimum assigns monotonically non-increasing floor
+    counts from lowest to highest bank — with strictly more floors in lower
+    banks than upper banks overall — though integer-floor quantization can tie
+    adjacent middle banks when a larger bank count leaves narrow margins (e.g.
+    ``compute_balanced_bands(40, 6)`` yields sizes ``[11, 8, 6, 5, 5, 4]``).
     """
     num_floors = _validate_positive_int("num_floors", num_floors, minimum=2)
     max_banks = num_floors - 1
@@ -162,8 +187,10 @@ def compute_balanced_bands(
     if validated_weights is not None:
         for fl, w in validated_weights.items():
             weights[fl] = w
-    if math.fsum(weights[2:]) <= 0.0:
+    max_weight = max(weights[2:])
+    if max_weight <= 0.0:
         raise ValueError("floor_weights must assign positive total weight to non-lobby floors")
+    norm_weights = [0.0, 0.0] + [w / max_weight for w in weights[2:]]
 
     if num_banks == 1:
         return (frozenset(range(1, num_floors + 1)),)
@@ -176,14 +203,14 @@ def compute_balanced_bands(
         cached = weighted_rtt_cache.get(key)
         if cached is not None:
             return cached
-        demand = math.fsum(weights[lo : hi + 1])
+        demand = math.fsum(norm_weights[lo : hi + 1])
         if demand <= 0.0:
             val = 0.0
         else:
             val = demand * _up_peak_rtt(
                 lo,
                 hi,
-                weights,
+                norm_weights,
                 demand=demand,
                 passengers_per_trip=passengers_per_trip,
                 timing=resolved_timing,
@@ -191,43 +218,66 @@ def compute_balanced_bands(
         weighted_rtt_cache[key] = val
         return val
 
-    # Exact minimax DP: dp[k][hi] = (max_bank_load, sum_sq_load, prev_hi)
-    # for partitioning floors 2..hi into k contiguous non-empty banks.
+    # Pass 1: exact minimax DP for optimal bottleneck per-car load.
+    # peak_dp[k][hi] = minimum possible max bank load partitioning 2..hi into k banks.
     inf = float("inf")
-    dp: list[list[tuple[float, float, int]]] = [
-        [(inf, inf, -1)] * (num_floors + 1) for _ in range(num_banks + 1)
+    peak_dp: list[list[float]] = [
+        [inf] * (num_floors + 1) for _ in range(num_banks + 1)
     ]
 
     for hi in range(2, num_floors - num_banks + 2):
-        load = _bank_weighted_rtt(2, hi) / cars[0]
-        dp[1][hi] = (load, load * load, 1)
+        peak_dp[1][hi] = _bank_weighted_rtt(2, hi) / cars[0]
 
     for k in range(2, num_banks + 1):
         bank_cars = cars[k - 1]
         max_hi = num_floors - (num_banks - k)
         for hi in range(k + 1, max_hi + 1):
-            best_max = inf
+            best_peak = inf
+            for prev in range(k, hi):
+                prev_peak = peak_dp[k - 1][prev]
+                load = _bank_weighted_rtt(prev + 1, hi) / bank_cars
+                cand_peak = load if load > prev_peak else prev_peak
+                if cand_peak < best_peak:
+                    best_peak = cand_peak
+            peak_dp[k][hi] = best_peak
+
+    optimal_peak = peak_dp[num_banks][num_floors]
+    if not math.isfinite(optimal_peak):
+        raise ValueError("Unable to compute finite balanced band loads for given parameters")
+
+    # Pass 2: minimize sum of squared normalized loads subject to load <= optimal_peak,
+    # preserving valid tie-break prefixes that a later bottleneck would hide in a single pass.
+    sq_dp: list[list[tuple[float, int]]] = [
+        [(inf, -1)] * (num_floors + 1) for _ in range(num_banks + 1)
+    ]
+
+    for hi in range(2, num_floors - num_banks + 2):
+        load = _bank_weighted_rtt(2, hi) / cars[0]
+        if load <= optimal_peak:
+            rel_load = load / optimal_peak
+            sq_dp[1][hi] = (rel_load * rel_load, 1)
+
+    for k in range(2, num_banks + 1):
+        bank_cars = cars[k - 1]
+        max_hi = num_floors - (num_banks - k)
+        for hi in range(k + 1, max_hi + 1):
             best_sq = inf
             best_prev = -1
             for prev in range(k, hi):
-                prev_max, prev_sq, _ = dp[k - 1][prev]
+                prev_sq, _ = sq_dp[k - 1][prev]
+                if prev_sq == inf:
+                    continue
                 load = _bank_weighted_rtt(prev + 1, hi) / bank_cars
-                cand_max = load if load > prev_max else prev_max
-                cand_sq = prev_sq + load * load
-                if cand_max < best_max or (cand_max == best_max and cand_sq < best_sq):
-                    best_max = cand_max
+                if load > optimal_peak:
+                    continue
+                rel_load = load / optimal_peak
+                cand_sq = prev_sq + rel_load * rel_load
+                if cand_sq < best_sq:
                     best_sq = cand_sq
                     best_prev = prev
-            dp[k][hi] = (best_max, best_sq, best_prev)
+            sq_dp[k][hi] = (best_sq, best_prev)
 
-    bounds: list[tuple[int, int]] = []
-    cur = num_floors
-    for k in range(num_banks, 0, -1):
-        prev = dp[k][cur][2]
-        bounds.append((prev + 1, cur))
-        cur = prev
-    bounds.reverse()
-
+    bounds = _reconstruct_band_bounds(sq_dp, num_floors, num_banks)
     return tuple(frozenset((1, *range(lo, hi + 1))) for lo, hi in bounds)
 
 
@@ -257,6 +307,28 @@ def _effective_direction(elevator: ElevatorSnapshot) -> Direction:
     )
 
 
+def _at_source_departure_direction(
+    elevator: ElevatorSnapshot,
+    request: Request,
+) -> Direction:
+    """Return LOOK departure direction at `request.source` with `request` added."""
+    candidate = PassengerSnapshot(
+        id=request.id,
+        request_tick=request.time,
+        source=request.source,
+        dest=request.dest,
+    )
+    remaining_onboard = tuple(p for p in elevator.onboard if p.dest != elevator.floor)
+    return resolve_direction(
+        LookState(
+            floor=elevator.floor,
+            direction=elevator.direction,
+            onboard=remaining_onboard,
+            waiting=(*elevator.waiting, candidate),
+        )
+    )
+
+
 def _nearest_car_key(elevator: ElevatorSnapshot, request: Request) -> tuple[int, int, int]:
     """Ranking key ``(tier, distance, elevator_id)`` where smaller is better.
 
@@ -282,7 +354,9 @@ def _nearest_car_key(elevator: ElevatorSnapshot, request: Request) -> tuple[int,
             (eff_dir is Direction.UP and elevator.floor < request.source)
             or (eff_dir is Direction.DOWN and elevator.floor > request.source)
         )
-        if eff_dir is req_dir and (strictly_towards or at_source_can_board):
+        if at_source_can_board and _at_source_departure_direction(elevator, request) is req_dir:
+            tier = 0
+        elif eff_dir is req_dir and strictly_towards:
             tier = 0
         elif strictly_towards:
             tier = 1

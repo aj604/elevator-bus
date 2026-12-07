@@ -34,6 +34,8 @@ from elevator_bus import (
     write_summary,
     write_viewer_html,
 )
+from elevator_bus.comparison import _plan_comparison_outputs
+from elevator_bus.cost_dispatchers import tune_fair_cost_dispatcher
 from elevator_bus.io import write_text
 
 _WORKLOAD_DEFAULT_FLOORS: dict[str, int] = {
@@ -428,6 +430,32 @@ def build_compare_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _paths_alias(a: Path, b: Path) -> bool:
+    """Return True if `a` and `b` refer to the same filesystem path."""
+    ra = a.resolve()
+    rb = b.resolve()
+    return ra == rb or (ra.exists() and rb.exists() and ra.samefile(rb))
+
+
+def _validate_cli_output_paths(
+    outputs: Sequence[tuple[str, Path]],
+    *,
+    input_path: Path | None,
+    parser: argparse.ArgumentParser,
+) -> None:
+    """Reject output paths that alias the input CSV or collide with each other."""
+    for idx, (desc, out_path) in enumerate(outputs):
+        if input_path is not None and _paths_alias(out_path, input_path):
+            parser.error(
+                f"{desc} path ({out_path}) would overwrite input file ({input_path})"
+            )
+        for other_desc, other_path in outputs[:idx]:
+            if _paths_alias(out_path, other_path):
+                parser.error(
+                    f"{desc} path ({out_path}) collides with {other_desc} path ({other_path})"
+                )
+
+
 def _run_single_cli(argv: Sequence[str]) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -440,20 +468,25 @@ def _run_single_cli(argv: Sequence[str]) -> int:
                 "--fairness-weight and --fairness-exponent require --dispatcher fair_cost"
             )
         try:
-            dispatcher = FairCostDispatcher(
-                fairness_weight=(
-                    FairCostDispatcher.DEFAULT_FAIRNESS_WEIGHT
-                    if args.fairness_weight is None
-                    else args.fairness_weight
-                ),
-                fairness_exponent=(
-                    FairCostDispatcher.DEFAULT_FAIRNESS_EXPONENT
-                    if args.fairness_exponent is None
-                    else args.fairness_exponent
-                ),
+            dispatcher = tune_fair_cost_dispatcher(
+                args.dispatcher,
+                fairness_weight=args.fairness_weight,
+                fairness_exponent=args.fairness_exponent,
             )
         except ValueError as exc:
             parser.error(str(exc))
+
+    positions_path = args.positions_out or (args.output_dir / "positions.csv")
+    summary_path = args.summary_out or (args.output_dir / "summary.txt")
+    single_outputs: list[tuple[str, Path]] = [
+        ("positions output", positions_path),
+        ("summary output", summary_path),
+    ]
+    if args.event_log_out is not None:
+        single_outputs.append(("event log output", args.event_log_out))
+    if args.viewer_out is not None:
+        single_outputs.append(("viewer output", args.viewer_out))
+    _validate_cli_output_paths(single_outputs, input_path=args.requests_csv, parser=parser)
 
     try:
         rows = load_requests_csv(args.requests_csv)
@@ -469,9 +502,6 @@ def _run_single_cli(argv: Sequence[str]) -> int:
         idle_policy=args.idle_policy,
     )
     summary = compute_summary(log)
-
-    positions_path = args.positions_out or (args.output_dir / "positions.csv")
-    summary_path = args.summary_out or (args.output_dir / "summary.txt")
 
     write_positions_csv(log, positions_path)
     write_summary(summary, summary_path)
@@ -554,6 +584,26 @@ def _run_compare_cli(argv: Sequence[str]) -> int:
         raise
     except ValueError as exc:
         parser.error(str(exc))
+
+    try:
+        planned = _plan_comparison_outputs(
+            result, args.output_dir, summary_path=args.summary_out
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    compare_outputs: list[tuple[str, Path]] = [
+        ("summary output", planned.summary_path),
+        *(
+            (f"event log for {label!r}", path)
+            for label, path in planned.event_log_paths.items()
+        ),
+    ]
+    _validate_cli_output_paths(
+        compare_outputs,
+        input_path=args.requests_csv,
+        parser=parser,
+    )
 
     try:
         write_comparison_outputs(result, args.output_dir, summary_path=args.summary_out)
