@@ -53,10 +53,15 @@ from elevator_bus.strategies import (
     unregister_idle_policy,
 )
 from elevator_bus.viewer import (
+    BankLayout,
     BoundingBox3D,
+    BuildingLayout,
+    DualShaftPosition,
+    ShaftCoord,
     ShaftLayout,
     ShaftPosition,
     build_viewer_payload,
+    compute_building_layout,
     compute_shaft_layout,
     render_viewer_html,
     write_viewer_html,
@@ -135,11 +140,14 @@ def simulate(
 
 
 __all__ = [
+    "BankLayout",
     "BoundingBox3D",
+    "BuildingLayout",
     "Direction",
     "Dispatcher",
     "DistributionStats",
     "DoorState",
+    "DualShaftPosition",
     "ElevatorSnapshot",
     "ElevatorSummary",
     "ElevatorTickState",
@@ -152,6 +160,7 @@ __all__ = [
     "RejectedRow",
     "Request",
     "RoundRobinDispatcher",
+    "ShaftCoord",
     "ShaftLayout",
     "ShaftPosition",
     "SimulationConfig",
@@ -163,6 +172,7 @@ __all__ = [
     "UnknownStrategyError",
     "WORKLOAD_GENERATORS",
     "build_viewer_payload",
+    "compute_building_layout",
     "compute_shaft_layout",
     "compute_summary",
     "create_dispatcher",

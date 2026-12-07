@@ -258,19 +258,425 @@ def compute_shaft_layout(
     )
 
 
+_BANK_PALETTE = (
+    "#38bdf8",  # sky
+    "#34d399",  # emerald
+    "#a78bfa",  # violet
+    "#fbbf24",  # amber
+    "#f472b6",  # pink
+    "#2dd4bf",  # teal
+    "#fb923c",  # orange
+    "#818cf8",  # indigo
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ShaftCoord:
+    """XZ placement and facing direction of one shaft in a layout mode."""
+
+    x: float
+    z: float
+    facing: int  # +1 faces +Z, -1 faces -Z
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"x": self.x, "z": self.z, "facing": self.facing}
+
+
+@dataclass(frozen=True, slots=True)
+class DualShaftPosition:
+    """Shaft geometry in both unfolded elevation (`flat`) and 3D multi-bay (`core`) modes."""
+
+    elevator_id: int
+    bank_id: int
+    slot_in_bank: int
+    width: float
+    depth: float
+    flat: ShaftCoord
+    core: ShaftCoord
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "elevator_id": self.elevator_id,
+            "bank_id": self.bank_id,
+            "slot_in_bank": self.slot_in_bank,
+            "width": self.width,
+            "depth": self.depth,
+            "flat": self.flat.to_dict(),
+            "core": self.core.to_dict(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class BankLayout:
+    """Logical express bank / bay grouping with bounds in both flat and core layouts."""
+
+    bank_id: int
+    short_name: str
+    name: str
+    band_label: str
+    color: str
+    served_floors: tuple[int, ...]
+    min_zone_floor: int
+    max_zone_floor: int
+    elevator_ids: tuple[int, ...]
+    is_express: bool
+    flat_bounds: BoundingBox3D
+    core_bounds: BoundingBox3D
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.bank_id,
+            "short": self.short_name,
+            "name": self.name,
+            "band_label": self.band_label,
+            "color": self.color,
+            "served_floors": list(self.served_floors),
+            "min_zone_floor": self.min_zone_floor,
+            "max_zone_floor": self.max_zone_floor,
+            "elevator_ids": list(self.elevator_ids),
+            "is_express": self.is_express,
+            "flat_bounds": self.flat_bounds.to_dict(),
+            "core_bounds": self.core_bounds.to_dict(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class BuildingLayout:
+    """Bank-aware dual layout supporting arbitrary elevator and floor counts."""
+
+    num_elevators: int
+    num_floors: int
+    floor_height: float
+    shaft_width: float
+    shaft_depth: float
+    corridor_depth: float
+    banks: tuple[BankLayout, ...]
+    shafts: tuple[DualShaftPosition, ...]
+    flat_bounds: BoundingBox3D
+    core_bounds: BoundingBox3D
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "num_elevators": self.num_elevators,
+            "num_floors": self.num_floors,
+            "floor_height": self.floor_height,
+            "shaft_width": self.shaft_width,
+            "shaft_depth": self.shaft_depth,
+            "corridor_depth": self.corridor_depth,
+            "banks": [b.to_dict() for b in self.banks],
+            "shafts": [s.to_dict() for s in self.shafts],
+            "flat_bounds": self.flat_bounds.to_dict(),
+            "core_bounds": self.core_bounds.to_dict(),
+        }
+
+
+def _format_floor_band(floors: Sequence[int], num_floors: int) -> str:
+    ordered = sorted(set(floors))
+    if not ordered:
+        return "F1"
+    if len(ordered) == num_floors and ordered[0] == 1 and ordered[-1] == num_floors:
+        return f"F1–{num_floors}"
+    # Collapse contiguous runs into readable ranges, e.g. F1, F13–22
+    runs: list[str] = []
+    start = prev = ordered[0]
+    for fl in ordered[1:]:
+        if fl == prev + 1:
+            prev = fl
+        else:
+            runs.append(f"F{start}" if start == prev else f"F{start}–{prev}")
+            start = prev = fl
+    runs.append(f"F{start}" if start == prev else f"F{start}–{prev}")
+    if len(runs) <= 3:
+        return ", ".join(runs)
+    return f"{runs[0]} … {runs[-1]} ({len(ordered)}F)"
+
+
+def _zone_display_name(zone_index: int, num_zones: int, is_express: bool) -> str:
+    if num_zones == 1:
+        return "Express" if is_express else "All Floors"
+    if num_zones == 2:
+        return ("Low-Rise", "High-Rise")[zone_index]
+    if num_zones == 3:
+        return ("Low-Rise", "Mid-Rise", "High-Rise")[zone_index]
+    if num_zones == 4:
+        return ("Low-Rise", "Mid-Low", "Mid-High", "Sky-Express")[zone_index]
+    if num_zones == 5:
+        return ("Low-Rise", "Low-Mid", "Mid-Rise", "High-Rise", "Sky-Express")[zone_index]
+    return f"Zone {zone_index + 1}"
+
+
+def compute_building_layout(
+    num_elevators: int,
+    num_floors: int,
+    served_floors: Sequence[Sequence[int] | frozenset[int]] | None = None,
+    *,
+    max_cars_per_bay: int = 10,
+    single_row_max: int = 4,
+    floor_height: float = 2.3,
+    shaft_width: float = 2.1,
+    shaft_depth: float = 1.95,
+    shaft_gap: float = 0.6,
+    corridor_depth: float = 4.5,
+    bank_gap_flat: float = 4.0,
+    bay_gap_x: float = 6.2,
+    bay_gap_z: float = 6.2,
+) -> BuildingLayout:
+    """Compute a bank-aware dual layout (`flat` elevation + `core` 3D multi-bay).
+
+    Elevators sharing identical `served_floors` are grouped into logical service
+    zones sorted bottom-to-top, and any group larger than `max_cars_per_bay` is
+    automatically split into balanced bays so 1 through 100+ elevators stay
+    non-overlapping and readable in both modes.
+    """
+    if isinstance(num_elevators, bool) or not isinstance(num_elevators, int) or num_elevators < 1:
+        raise ValueError(f"num_elevators must be >= 1, got {num_elevators!r}")
+    if isinstance(num_floors, bool) or not isinstance(num_floors, int) or num_floors < 2:
+        raise ValueError(f"num_floors must be >= 2, got {num_floors!r}")
+    if isinstance(max_cars_per_bay, bool) or not isinstance(max_cars_per_bay, int) or max_cars_per_bay < 1:
+        raise ValueError(f"max_cars_per_bay must be >= 1, got {max_cars_per_bay!r}")
+    if isinstance(single_row_max, bool) or not isinstance(single_row_max, int) or single_row_max < 1:
+        raise ValueError(f"single_row_max must be >= 1, got {single_row_max!r}")
+
+    fh = _validate_positive_finite("floor_height", floor_height)
+    sw = _validate_positive_finite("shaft_width", shaft_width)
+    sd = _validate_positive_finite("shaft_depth", shaft_depth)
+    sg = _validate_positive_finite("shaft_gap", shaft_gap)
+    cd = _validate_positive_finite("corridor_depth", corridor_depth)
+    bg_flat = _validate_positive_finite("bank_gap_flat", bank_gap_flat)
+    bg_x = _validate_positive_finite("bay_gap_x", bay_gap_x)
+    bg_z = _validate_positive_finite("bay_gap_z", bay_gap_z)
+
+    all_floors = tuple(range(1, num_floors + 1))
+    if served_floors is None:
+        normalized_served = [all_floors for _ in range(num_elevators)]
+    else:
+        if len(served_floors) != num_elevators:
+            raise ValueError(
+                f"served_floors length ({len(served_floors)}) must equal num_elevators ({num_elevators})"
+            )
+        normalized_served = [tuple(sorted(set(fs))) for fs in served_floors]
+
+    # 1) Group elevators by identical served_floors signature, sorted low-to-high
+    groups: dict[tuple[int, ...], list[int]] = {}
+    for eid, key in enumerate(normalized_served):
+        groups.setdefault(key, []).append(eid)
+
+    sorted_groups = sorted(
+        groups.items(),
+        key=lambda item: (
+            min((f for f in item[0] if f > 1), default=1),
+            max(item[0]) if item[0] else 1,
+            item[1][0],
+        ),
+    )
+
+    # Chunk large zones into balanced bays of <= max_cars_per_bay
+    raw_banks: list[dict[str, Any]] = []
+    num_zones = len(sorted_groups)
+    for z_idx, (floors_key, eids) in enumerate(sorted_groups):
+        is_express = len(floors_key) < num_floors
+        n_chunks = max(1, math.ceil(len(eids) / max_cars_per_bay))
+        base_size, rem = divmod(len(eids), n_chunks)
+        base_name = _zone_display_name(z_idx, num_zones, is_express)
+        non_lobby = [f for f in floors_key if f > 1]
+        min_zone_floor = min(non_lobby) if non_lobby else (min(floors_key) if floors_key else 1)
+        max_zone_floor = max(floors_key) if floors_key else num_floors
+        offset = 0
+        for c in range(n_chunks):
+            size = base_size + (1 if c < rem else 0)
+            sub_eids = tuple(eids[offset : offset + size])
+            offset += size
+            b_idx = len(raw_banks)
+            suffix = (
+                ""
+                if n_chunks == 1
+                else f" {chr(65 + c)}"
+                if c < 26
+                else f" #{c + 1}"
+            )
+            raw_banks.append(
+                {
+                    "bank_id": b_idx,
+                    "short_name": f"B{b_idx + 1}",
+                    "name": f"{base_name}{suffix}",
+                    "band_label": _format_floor_band(floors_key, num_floors),
+                    "color": _BANK_PALETTE[b_idx % len(_BANK_PALETTE)],
+                    "served_floors": floors_key,
+                    "min_zone_floor": min_zone_floor,
+                    "max_zone_floor": max_zone_floor,
+                    "elevator_ids": sub_eids,
+                    "is_express": is_express,
+                }
+            )
+
+    pitch_x = sw + sg
+    flat_coords: dict[int, ShaftCoord] = {}
+    core_coords: dict[int, ShaftCoord] = {}
+    shaft_meta: dict[int, tuple[int, int]] = {}  # eid -> (bank_id, slot_in_bank)
+
+    # 2) Unfolded Flat Elevation layout (single unobstructed plane Z=0, grouped by bank)
+    cursor_x = 0.0
+    flat_spans: list[tuple[float, float]] = []
+    for rb in raw_banks:
+        eids = rb["elevator_ids"]
+        start_x = cursor_x
+        for slot, eid in enumerate(eids):
+            x = cursor_x + slot * pitch_x
+            flat_coords[eid] = ShaftCoord(x=x, z=0.0, facing=1)
+            shaft_meta[eid] = (rb["bank_id"], slot)
+        end_x = cursor_x + (len(eids) - 1) * pitch_x
+        flat_spans.append((start_x, end_x))
+        cursor_x = end_x + pitch_x + bg_flat
+
+    flat_min_x_raw = min(c.x for c in flat_coords.values())
+    flat_max_x_raw = max(c.x for c in flat_coords.values())
+    flat_mid_x = (flat_min_x_raw + flat_max_x_raw) * 0.5
+    for eid, coord in list(flat_coords.items()):
+        flat_coords[eid] = ShaftCoord(x=coord.x - flat_mid_x, z=coord.z, facing=coord.facing)
+
+    # 3) Architectural 3D Multi-Bay Core layout (cols x rows grid of facing bays)
+    n_banks = len(raw_banks)
+    grid_cols = max(1, math.ceil(math.sqrt(n_banks)))
+    grid_rows = math.ceil(n_banks / grid_cols)
+    max_bay_cars = max(len(rb["elevator_ids"]) for rb in raw_banks)
+    max_side_cars = (
+        max(1, math.ceil(max_bay_cars / 2))
+        if max_bay_cars > single_row_max
+        else max_bay_cars
+    )
+    cell_w = max_side_cars * pitch_x + 2.2
+    cell_d = (
+        max(cd + 2.0 * sd + 2.4, 1.5 * cd + 2.4)
+        if max_bay_cars > single_row_max
+        else max(cd + sd + 2.2, 1.5 * cd + 2.2)
+    )
+
+    bank_layouts: list[BankLayout] = []
+    max_y = num_floors * fh
+    for idx, rb in enumerate(raw_banks):
+        col = idx % grid_cols
+        row = idx // grid_cols
+        row_count = min(grid_cols, n_banks - row * grid_cols)
+        bay_cx = (col - (row_count - 1) * 0.5) * (cell_w + bg_x)
+        bay_cz = (row - (grid_rows - 1) * 0.5) * (cell_d + bg_z)
+
+        eids = rb["elevator_ids"]
+        if len(eids) <= single_row_max:
+            z_row = bay_cz - (cd * 0.25 + sd * 0.5)
+            for slot, eid in enumerate(eids):
+                x = bay_cx + (slot - (len(eids) - 1) * 0.5) * pitch_x
+                core_coords[eid] = ShaftCoord(x=x, z=z_row, facing=1)
+            c_min_z = z_row - sd * 0.5 - 0.85
+            c_max_z = z_row + sd * 0.5 + cd
+        else:
+            side0 = math.ceil(len(eids) / 2)
+            side1 = len(eids) - side0
+            z_off = cd * 0.5 + sd * 0.5
+            for slot, eid in enumerate(eids[:side0]):
+                x = bay_cx + (slot - (side0 - 1) * 0.5) * pitch_x
+                core_coords[eid] = ShaftCoord(x=x, z=bay_cz - z_off, facing=1)
+            for slot, eid in enumerate(eids[side0:]):
+                x = bay_cx + (slot - (side1 - 1) * 0.5) * pitch_x
+                core_coords[eid] = ShaftCoord(x=x, z=bay_cz + z_off, facing=-1)
+            c_min_z = bay_cz - z_off - sd * 0.5 - 0.85
+            c_max_z = bay_cz + z_off + sd * 0.5 + 0.85
+
+        xs_core = [core_coords[eid].x for eid in eids]
+        sx_flat, ex_flat = flat_spans[idx]
+        flat_bb = BoundingBox3D(
+            min_x=sx_flat - flat_mid_x - sw * 0.5 - 0.8,
+            max_x=ex_flat - flat_mid_x + sw * 0.5 + 0.8,
+            min_y=0.0,
+            max_y=max_y,
+            min_z=-sd * 0.5 - 0.8,
+            max_z=sd * 0.5 + 4.0,
+        )
+        core_bb = BoundingBox3D(
+            min_x=min(xs_core) - sw * 0.5 - 1.2,
+            max_x=max(xs_core) + sw * 0.5 + 1.2,
+            min_y=0.0,
+            max_y=max_y,
+            min_z=c_min_z,
+            max_z=c_max_z,
+        )
+        bank_layouts.append(
+            BankLayout(
+                bank_id=rb["bank_id"],
+                short_name=rb["short_name"],
+                name=rb["name"],
+                band_label=rb["band_label"],
+                color=rb["color"],
+                served_floors=rb["served_floors"],
+                min_zone_floor=rb["min_zone_floor"],
+                max_zone_floor=rb["max_zone_floor"],
+                elevator_ids=eids,
+                is_express=rb["is_express"],
+                flat_bounds=flat_bb,
+                core_bounds=core_bb,
+            )
+        )
+
+    shafts = tuple(
+        DualShaftPosition(
+            elevator_id=eid,
+            bank_id=shaft_meta[eid][0],
+            slot_in_bank=shaft_meta[eid][1],
+            width=sw,
+            depth=sd,
+            flat=flat_coords[eid],
+            core=core_coords[eid],
+        )
+        for eid in range(num_elevators)
+    )
+
+    flat_bounds = BoundingBox3D(
+        min_x=min(b.flat_bounds.min_x for b in bank_layouts) - 1.6,
+        max_x=max(b.flat_bounds.max_x for b in bank_layouts) + 1.6,
+        min_y=0.0,
+        max_y=max_y,
+        min_z=min(b.flat_bounds.min_z for b in bank_layouts) - 0.4,
+        max_z=max(b.flat_bounds.max_z for b in bank_layouts) + 0.4,
+    )
+    core_bounds = BoundingBox3D(
+        min_x=min(b.core_bounds.min_x for b in bank_layouts) - 1.6,
+        max_x=max(b.core_bounds.max_x for b in bank_layouts) + 1.6,
+        min_y=0.0,
+        max_y=max_y,
+        min_z=min(b.core_bounds.min_z for b in bank_layouts) - 1.2,
+        max_z=max(b.core_bounds.max_z for b in bank_layouts) + 1.2,
+    )
+
+    return BuildingLayout(
+        num_elevators=num_elevators,
+        num_floors=num_floors,
+        floor_height=fh,
+        shaft_width=sw,
+        shaft_depth=sd,
+        corridor_depth=cd,
+        banks=tuple(bank_layouts),
+        shafts=shafts,
+        flat_bounds=flat_bounds,
+        core_bounds=core_bounds,
+    )
+
+
 def build_viewer_payload(event_log: EventLog) -> dict[str, Any]:
     """Build the JSON-serializable viewer payload purely from an EventLog."""
     if not event_log.ticks:
         raise ValueError("EventLog must contain at least one tick snapshot")
-    layout = compute_shaft_layout(
-        event_log.config.num_elevators,
-        event_log.config.num_floors,
+    cfg = event_log.config
+    layout = compute_shaft_layout(cfg.num_elevators, cfg.num_floors)
+    building_layout = compute_building_layout(
+        cfg.num_elevators,
+        cfg.num_floors,
+        cfg.served_floors,
     )
     return {
         "schema_version": 1,
         "mode": "single",
         "event_log": event_log.to_dict(),
         "layout": layout.to_dict(),
+        "building_layout": building_layout.to_dict(),
     }
 
 
@@ -382,38 +788,70 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
 </head>
 <body>
   <div id="app">
-    <div id="viewport"></div>
-    <div id="webgl-fallback" class="collapsed"></div>
-
-    <header id="hud-header" class="hud-card">
-      <div class="brand-row">
+    <header id="topbar">
+      <div class="brand-group">
         <span class="brand-title">elevator-bus</span>
         <span class="brand-tag">3D Replay</span>
+        <div class="meta-pills">
+          <span class="pill"><span class="pill-label">Dispatcher</span><span id="meta-dispatcher"></span></span>
+          <span class="pill"><span class="pill-label">Idle</span><span id="meta-idle"></span></span>
+          <span class="pill"><span class="pill-label">Building</span><span id="meta-building"></span></span>
+          <span class="pill"><span class="pill-label">Dwell</span><span id="meta-dwell"></span></span>
+        </div>
       </div>
-      <div class="meta-pills">
-        <span class="pill"><span class="pill-label">Dispatcher</span><span id="meta-dispatcher"></span></span>
-        <span class="pill"><span class="pill-label">Idle</span><span id="meta-idle"></span></span>
-        <span class="pill"><span class="pill-label">Building</span><span id="meta-building"></span></span>
-        <span class="pill"><span class="pill-label">Dwell</span><span id="meta-dwell"></span></span>
+
+      <div id="bank-pills" class="bank-pills"></div>
+
+      <div class="mode-actions">
+        <button type="button" id="btn-morph" class="btn btn-accent" title="Morph between 3D Core and Flat Wall (M)">Morph → Flat Wall (M)</button>
+        <button type="button" id="btn-toggle-ortho" class="btn" title="Switch Perspective / Orthographic projection">View: 3D Persp</button>
+        <button type="button" id="btn-cutaway" class="btn" title="Toggle Cutaway vs Ghost Dim when isolating a bank">Isolate: Ghost Dim</button>
       </div>
     </header>
+
+    <aside id="floor-rail" aria-label="Floor queue heatmap">
+      <div class="rail-title">Floors</div>
+      <canvas id="floor-heat-canvas"></canvas>
+      <div id="floor-hover-tip">Click<br>floor</div>
+    </aside>
+
+    <main id="stage">
+      <div id="viewport"></div>
+      <div id="webgl-fallback" class="collapsed"></div>
+
+      <div id="selected-car-pill">
+        <span id="selected-car-text">E0</span>
+        <button type="button" id="btn-follow-car" class="btn btn-sm">Follow</button>
+        <button type="button" id="btn-clear-car" class="btn btn-sm" title="Clear selection">×</button>
+      </div>
+
+    </main>
 
     <aside id="hud-sidebar">
       <section class="hud-card">
         <div class="section-header">
-          <span class="section-title">Camera</span>
+          <span class="section-title">Camera Pins</span>
+          <button type="button" id="btn-add-pin" class="btn btn-toggle btn-primary" title="Save current camera viewpoint as a reusable pin">+ Pin View</button>
         </div>
-        <div class="cam-buttons">
-          <button type="button" id="btn-cam-iso" class="btn">Reset</button>
-          <button type="button" id="btn-cam-front" class="btn">Front</button>
-          <button type="button" id="btn-cam-top" class="btn">Top</button>
+        <div id="preset-pins" class="pin-grid">
+          <button type="button" id="btn-cam-iso" class="btn pin-btn" title="Full building overview (R)">Full Tower</button>
+          <button type="button" id="btn-cam-front" class="btn pin-btn" title="Straight-on elevation">Front</button>
+          <button type="button" id="btn-cam-lobby" class="btn pin-btn" title="Ground floor lobby (F1)">Lobby F1</button>
+          <button type="button" id="btn-cam-mid" class="btn pin-btn" title="Mid-tower floors">Mid-Tower</button>
+          <button type="button" id="btn-cam-sky" class="btn pin-btn" title="Upper floors & penthouse">Sky / Roof</button>
+          <button type="button" id="btn-cam-top" class="btn pin-btn" title="Overhead core plan">Top Plan</button>
+          <button type="button" id="btn-cam-corridor" class="btn pin-btn" title="Step inside active bank corridor">Inside Bay</button>
+          <button type="button" id="btn-cam-hotspot" class="btn pin-btn btn-hotspot" title="Fly to floor with worst live queue (H)">Hotspot</button>
         </div>
+        <div id="custom-pins" class="custom-pins collapsed"></div>
       </section>
 
       <section class="hud-card">
         <div class="section-header">
-          <span class="section-title">Elevators</span>
+          <span class="section-title" id="roster-title">Elevators</span>
+          <span class="section-hint" id="roster-hint">Click to follow</span>
         </div>
+        <div id="bank-list"></div>
         <div id="car-roster"></div>
       </section>
 
@@ -429,7 +867,7 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
           </div>
           <div>
             <div class="legend-bar legend-wait-bar"></div>
-            <div class="legend-labels"><span>Assigned Car</span><span>Long Wait → Red</span></div>
+            <div class="legend-labels"><span>Fresh Wait</span><span>Urgent</span><span>Long Wait → Red</span></div>
           </div>
           <div class="legend-items">
             <span class="legend-item"><span class="legend-dot" style="background:#64748b"></span>IDLE</span>
@@ -439,13 +877,14 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
             <span class="legend-item"><span class="legend-dot" style="background:#38bdf8"></span>ALIGHTING</span>
             <span class="legend-item"><span class="legend-dot" style="background:#10b981"></span>BOARDING</span>
             <span class="legend-item"><span class="legend-dot" style="background:#fb923c"></span>CLOSING</span>
-            <span class="legend-item"><span class="legend-dot" style="background:#b45309;border:1px solid #f59e0b"></span>Express Skip</span>
           </div>
         </div>
       </section>
+
+      <div id="stage-hint">Drag to orbit/pan · Scroll to zoom · Click car or floor rail · M morph · H hotspot · R reset</div>
     </aside>
 
-    <footer id="hud-playback" class="hud-card">
+    <footer id="hud-playback">
       <div class="transport-group">
         <button type="button" id="btn-step-back" class="btn btn-icon" title="Previous tick (Left Arrow)">-1</button>
         <button type="button" id="btn-play" class="btn btn-primary" title="Play / Pause (Space)">Pause</button>
@@ -475,6 +914,8 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
         <span>Ride <strong id="count-onboard">0</strong></span>
         <span>Done <strong id="count-delivered">0/0</strong></span>
       </div>
+
+      <span id="fps-chip">60 FPS</span>
     </footer>
   </div>
 

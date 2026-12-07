@@ -14,6 +14,7 @@ from elevator_bus import (
     EventLog,
     Request,
     build_viewer_payload,
+    compute_building_layout,
     compute_shaft_layout,
     render_viewer_html,
     simulate,
@@ -247,3 +248,138 @@ def test_viewer_cli_invalid_json_is_usage_error(tmp_path: Path, raw_json: str) -
     assert proc.returncode != 0
     assert "Traceback" not in proc.stderr
     assert "error:" in proc.stderr
+
+
+def _assert_building_layout_non_overlapping(
+    num_elevators: int,
+    num_floors: int,
+    served_floors: list[list[int]] | None = None,
+    **kwargs,
+) -> None:
+    layout = compute_building_layout(num_elevators, num_floors, served_floors, **kwargs)
+    assert layout.num_elevators == num_elevators
+    assert layout.num_floors == num_floors
+    assert len(layout.shafts) == num_elevators
+    assert [s.elevator_id for s in layout.shafts] == list(range(num_elevators))
+
+    # Every elevator belongs to exactly one bank.
+    seen_eids = [eid for b in layout.banks for eid in b.elevator_ids]
+    assert sorted(seen_eids) == list(range(num_elevators))
+
+    # Pairwise strict non-overlap in BOTH flat and core coordinates.
+    for mode in ("flat", "core"):
+        for i, a in enumerate(layout.shafts):
+            ca = getattr(a, mode)
+            for b in layout.shafts[i + 1 :]:
+                cb = getattr(b, mode)
+                dx = abs(ca.x - cb.x)
+                dz = abs(ca.z - cb.z)
+                min_dx = (a.width + b.width) * 0.5
+                min_dz = (a.depth + b.depth) * 0.5
+                assert dx >= min_dx + 1e-6 or dz >= min_dz + 1e-6, (
+                    f"{mode} shafts {a.elevator_id} and {b.elevator_id} overlap (n={num_elevators})"
+                )
+
+        overall = layout.flat_bounds if mode == "flat" else layout.core_bounds
+        assert overall.min_y == 0.0
+        assert overall.max_y == pytest.approx(num_floors * layout.floor_height)
+        for s in layout.shafts:
+            c = getattr(s, mode)
+            bank = layout.banks[s.bank_id]
+            bb = bank.flat_bounds if mode == "flat" else bank.core_bounds
+            assert c.x - s.width * 0.5 > bb.min_x >= overall.min_x
+            assert c.x + s.width * 0.5 < bb.max_x <= overall.max_x
+            assert c.z - s.depth * 0.5 > bb.min_z >= overall.min_z
+            assert c.z + s.depth * 0.5 < bb.max_z <= overall.max_z
+
+    # Pairwise non-overlap of bank core bounding boxes (corridors never collide across bays).
+    for i, ba in enumerate(layout.banks):
+        for bb in layout.banks[i + 1 :]:
+            a = ba.core_bounds
+            b = bb.core_bounds
+            separated_x = a.max_x <= b.min_x + 1e-6 or b.max_x <= a.min_x + 1e-6
+            separated_z = a.max_z <= b.min_z + 1e-6 or b.max_z <= a.min_z + 1e-6
+            assert separated_x or separated_z, (
+                f"Bank core bounds {ba.bank_id} and {bb.bank_id} overlap"
+            )
+
+
+@pytest.mark.parametrize("num_elevators", [1, 2, 4, 5, 8, 10, 12, 16, 32, 50, 64, 100])
+def test_building_layout_non_overlapping_up_to_100_elevators(num_elevators: int) -> None:
+    _assert_building_layout_non_overlapping(num_elevators, num_floors=50)
+
+
+def test_building_layout_groups_express_zones_and_chunks_large_banks() -> None:
+    # Deliberately out-of-order served_floors to verify low-to-high zone sorting:
+    # 10 sky cars, 12 mid cars (chunked into 2 balanced bays of 6), 8 low cars.
+    sky = [1, *range(36, 51)]
+    mid = [1, *range(16, 36)]
+    low = list(range(1, 16))
+    served = [sky] * 10 + [mid] * 12 + [low] * 8
+
+    layout = compute_building_layout(30, 50, served, max_cars_per_bay=10)
+    _assert_building_layout_non_overlapping(30, 50, served, max_cars_per_bay=10)
+
+    assert len(layout.banks) == 4
+    # Low-Rise first, then Mid-Rise A & B (6 + 6), then High-Rise / Sky last.
+    assert layout.banks[0].elevator_ids == tuple(range(22, 30))
+    assert layout.banks[0].band_label == "F1–15"
+    assert len(layout.banks[1].elevator_ids) == 6
+    assert len(layout.banks[2].elevator_ids) == 6
+    assert layout.banks[3].elevator_ids == tuple(range(0, 10))
+    assert layout.banks[3].band_label == "F1, F36–50"
+    assert all(b.is_express for b in layout.banks)
+
+
+def test_building_layout_50_elevators_100_floors_and_viewer_controls() -> None:
+    served = (
+        [list(range(1, 21))] * 10
+        + [[1, *range(21, 41)]] * 10
+        + [[1, *range(41, 61)]] * 10
+        + [[1, *range(61, 81)]] * 10
+        + [[1, *range(81, 101)]] * 10
+    )
+    _assert_building_layout_non_overlapping(50, 100, served)
+
+    log = simulate(
+        [Request(0, "p1", 1, 15), Request(1, "p2", 1, 95), Request(2, "p3", 55, 1)],
+        num_floors=100,
+        num_elevators=50,
+        capacity=6,
+        served_floors=served,
+    )
+    html = render_viewer_html(log)
+    payload = extract_viewer_payload(html)
+
+    assert "building_layout" in payload
+    assert payload["building_layout"] == compute_building_layout(50, 100, served).to_dict()
+    assert len(payload["building_layout"]["banks"]) == 5
+
+    # Verify hybrid morph, floor heatmap rail, and camera pin controls are rendered.
+    for control_id in (
+        'id="btn-morph"',
+        'id="btn-toggle-ortho"',
+        'id="btn-cutaway"',
+        'id="floor-heat-canvas"',
+        'id="btn-cam-iso"',
+        'id="btn-cam-front"',
+        'id="btn-cam-lobby"',
+        'id="btn-cam-mid"',
+        'id="btn-cam-sky"',
+        'id="btn-cam-top"',
+        'id="btn-cam-corridor"',
+        'id="btn-cam-hotspot"',
+        'id="btn-add-pin"',
+    ):
+        assert control_id in html
+
+
+def test_building_layout_rejects_invalid_inputs() -> None:
+    with pytest.raises(ValueError, match="num_elevators"):
+        compute_building_layout(0, 10)
+    with pytest.raises(ValueError, match="num_floors"):
+        compute_building_layout(4, 1)
+    with pytest.raises(ValueError, match="max_cars_per_bay"):
+        compute_building_layout(4, 10, max_cars_per_bay=0)
+    with pytest.raises(ValueError, match="served_floors length"):
+        compute_building_layout(4, 10, [[1, 2], [1, 2]])
