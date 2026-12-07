@@ -442,3 +442,110 @@ def test_validation_errors_fail_fast() -> None:
         generate_tall_building_stress(
             num_floors=2, interfloor_share=0.2, num_requests=0
         )
+
+
+@pytest.mark.parametrize(
+    "regime",
+    ["up_peak", "down_peak", "midday_interfloor", "tall_building_stress"],
+)
+def test_negative_and_positive_seeds_produce_distinct_workloads(regime: str) -> None:
+    pos = generate_workload(regime, num_floors=12, num_requests=100, duration=300, seed=17)
+    neg = generate_workload(regime, num_floors=12, num_requests=100, duration=300, seed=-17)
+    neg_repeat = generate_workload(
+        regime, num_floors=12, num_requests=100, duration=300, seed=-17
+    )
+    zero = generate_workload(regime, num_floors=12, num_requests=100, duration=300, seed=0)
+    minus_one = generate_workload(regime, num_floors=12, num_requests=100, duration=300, seed=-1)
+    plus_one = generate_workload(regime, num_floors=12, num_requests=100, duration=300, seed=1)
+
+    assert neg == neg_repeat
+    assert pos != neg
+    assert len({tuple(pos), tuple(neg), tuple(zero), tuple(minus_one), tuple(plus_one)}) == 5
+
+
+def test_midday_interfloor_hub_branch_preserves_lobby_share() -> None:
+    # Unbanded 4-floor building with hub_share=1, lobby_share=0 must not touch Floor 1.
+    zero_lobby = generate_midday_interfloor(
+        num_floors=4,
+        num_requests=2000,
+        duration=400,
+        seed=17,
+        hub_weights={2: 1.0},
+        hub_share=1.0,
+        lobby_share=0.0,
+    )
+    assert all(r.source != 1 and r.dest != 1 for r in zero_lobby)
+    assert all(2 in (r.source, r.dest) for r in zero_lobby)
+
+    # Non-zero lobby_share should closely match the configured proportion without hub inflation.
+    mixed = generate_midday_interfloor(
+        num_floors=6,
+        num_requests=2000,
+        duration=400,
+        seed=23,
+        hub_weights={3: 1.0},
+        hub_share=0.60,
+        lobby_share=0.20,
+    )
+    lobby_touches = sum(1 for r in mixed if 1 in (r.source, r.dest))
+    assert 0.16 <= lobby_touches / len(mixed) <= 0.24
+
+
+def test_weight_normalization_handles_extreme_scales() -> None:
+    # Extreme large weights (1e308) must not overflow in any regime, even with partial floor_weights.
+    for regime, weight_kwarg in (
+        ("up_peak", "floor_weights"),
+        ("down_peak", "floor_weights"),
+        ("midday_interfloor", "hub_weights"),
+        ("tall_building_stress", "floor_weights"),
+    ):
+        partial_huge = generate_workload(
+            regime,
+            num_floors=3,
+            num_requests=200,
+            duration=100,
+            seed=7,
+            **{weight_kwarg: {2: 1e308, 3: 1e308}},
+        )
+        _assert_valid_request_list(partial_huge, expected_count=200, num_floors=3, duration=100)
+
+        # Scaling all specified weights identically must be completely scale-invariant.
+        floors = (2, 3) if weight_kwarg == "hub_weights" else (1, 2, 3)
+        reqs_unit = generate_workload(
+            regime,
+            num_floors=3,
+            num_requests=200,
+            duration=100,
+            seed=7,
+            **{weight_kwarg: {f: 1.0 for f in floors}},
+        )
+        reqs_huge = generate_workload(
+            regime,
+            num_floors=3,
+            num_requests=200,
+            duration=100,
+            seed=7,
+            **{weight_kwarg: {f: 1e308 for f in floors}},
+        )
+        reqs_tiny = generate_workload(
+            regime,
+            num_floors=3,
+            num_requests=200,
+            duration=100,
+            seed=7,
+            **{weight_kwarg: {f: 5e-324 for f in floors}},
+        )
+        assert reqs_huge == reqs_unit
+        assert reqs_tiny == reqs_unit
+
+    # Subnormal equal weights must remain unbiased (~50/50, not ~25/75).
+    sample = generate_up_peak(
+        num_floors=3,
+        num_requests=2000,
+        duration=100,
+        seed=19,
+        lobby_share=1.0,
+        floor_weights={2: 5e-324, 3: 5e-324},
+    )
+    floor_2_share = sum(1 for r in sample if r.dest == 2) / len(sample)
+    assert 0.45 <= floor_2_share <= 0.55

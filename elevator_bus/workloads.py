@@ -25,6 +25,13 @@ def _validate_seed(seed: Any) -> int:
     return seed
 
 
+def _make_rng(seed: int) -> random.Random:
+    # CPython's random.Random(int) hashes abs(seed), so +n and -n collide.
+    # Zigzag-encode signed ints bijectively onto non-negative ints before seeding.
+    encoded = (seed << 1) if seed >= 0 else ((-seed) << 1) - 1
+    return random.Random(encoded)
+
+
 def _validate_share(name: str, value: Any) -> float:
     if (
         not isinstance(value, (int, float))
@@ -135,7 +142,13 @@ def _build_weighted_pool(
             kept_weights.append(w)
     if not kept_items:
         return ((), None)
-    return (tuple(kept_items), tuple(kept_weights))
+
+    # Scale by max first to prevent overflow (e.g. 1e308) and subnormal underflow/skew (e.g. 5e-324).
+    max_w = max(kept_weights)
+    scaled = [w / max_w for w in kept_weights]
+    total = math.fsum(scaled)
+    normalized = tuple(s / total for s in scaled)
+    return (tuple(kept_items), normalized)
 
 
 def _sample_pool(rng: random.Random, pool: _WeightedPool) -> int:
@@ -228,7 +241,7 @@ def generate_up_peak(
     if num_requests == 0:
         return []
 
-    rng = random.Random(seed)
+    rng = _make_rng(seed)
     times = _sample_uniform_times(rng, num_requests, duration)
     requests: list[Request] = []
     for idx, tick in enumerate(times, start=1):
@@ -298,7 +311,7 @@ def generate_down_peak(
     if num_requests == 0:
         return []
 
-    rng = random.Random(seed)
+    rng = _make_rng(seed)
     times = _sample_uniform_times(rng, num_requests, duration)
     requests: list[Request] = []
     for idx, tick in enumerate(times, start=1):
@@ -336,7 +349,10 @@ def generate_midday_interfloor(
             defaults to a single mid-building hub floor near `num_floors // 2`. Pass
             an empty mapping `{}` to disable hub concentration.
         hub_share: Probability in `[0.0, 1.0]` that a request travels to or from a hub.
-        lobby_share: Probability in `[0.0, 1.0]` that a request travels to or from Floor 1.
+            Non-lobby hubs pair with reachable non-lobby floors whenever available so
+            the hub branch does not inflate `lobby_share`.
+        lobby_share: Probability in `[0.0, 1.0]` that a request travels to or from Floor 1
+            (exact when non-lobby hubs and inter-floor pairs exist and Floor 1 is not a hub).
             Must satisfy `hub_share + lobby_share <= 1.0`.
         served_floors: Optional express elevator floor sets. When supplied, every
             generated `(source, dest)` pair is served by at least one elevator.
@@ -374,6 +390,14 @@ def generate_midday_interfloor(
         raise ValueError(
             "hub_weights contains no servable floor with positive weight under this configuration"
         )
+    # Pair non-lobby hubs with non-lobby partners when available so lobby_share is preserved.
+    hub_partners: dict[int, tuple[int, ...]] = {}
+    for hub in hub_pool[0]:
+        if hub == 1:
+            hub_partners[hub] = reachable[hub]
+        else:
+            non_lobby_partners = tuple(d for d in reachable[hub] if d != 1)
+            hub_partners[hub] = non_lobby_partners if non_lobby_partners else reachable[hub]
 
     effective_lobby_share = lobby_share
     if effective_lobby_share > 0.0 and not reachable[1]:
@@ -396,7 +420,7 @@ def generate_midday_interfloor(
     if num_requests == 0:
         return []
 
-    rng = random.Random(seed)
+    rng = _make_rng(seed)
     times = _sample_uniform_times(rng, num_requests, duration)
     requests: list[Request] = []
     lobby_cutoff = (
@@ -409,7 +433,7 @@ def generate_midday_interfloor(
         u = rng.random()
         if u < effective_hub_share:
             hub = _sample_pool(rng, hub_pool)
-            partner = rng.choice(reachable[hub])
+            partner = rng.choice(hub_partners[hub])
             if rng.random() < 0.5:
                 source, dest = partner, hub
             else:
@@ -494,7 +518,7 @@ def generate_tall_building_stress(
     if num_requests == 0:
         return []
 
-    rng = random.Random(seed)
+    rng = _make_rng(seed)
     times = _sample_wave_times(rng, num_requests, duration, burst_waves)
     requests: list[Request] = []
     for idx, tick in enumerate(times, start=1):
