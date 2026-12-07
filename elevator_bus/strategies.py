@@ -166,7 +166,21 @@ _IDLE_POLICY_REGISTRY: _StrategyRegistry[IdlePolicy] = _StrategyRegistry(
     "idle policy", IdlePolicy
 )
 
+def _create_cost_based() -> Dispatcher:
+    from elevator_bus.cost_dispatchers import CostBasedDispatcher
+
+    return CostBasedDispatcher()
+
+
+def _create_fair_cost() -> Dispatcher:
+    from elevator_bus.cost_dispatchers import FairCostDispatcher
+
+    return FairCostDispatcher()
+
+
 _DISPATCHER_REGISTRY.register(RoundRobinDispatcher.name, RoundRobinDispatcher)
+_DISPATCHER_REGISTRY.register("cost_based", _create_cost_based)
+_DISPATCHER_REGISTRY.register("fair_cost", _create_fair_cost)
 _IDLE_POLICY_REGISTRY.register(StayIdlePolicy.name, StayIdlePolicy)
 
 

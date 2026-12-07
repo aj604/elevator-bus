@@ -6,6 +6,12 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
+from elevator_bus.cost_dispatchers import (
+    CostBasedDispatcher,
+    FairCostDispatcher,
+    PassengerProjection,
+    rollout_car,
+)
 from elevator_bus.engine import InvalidAssignmentError, run_simulation
 from elevator_bus.io import (
     DistributionStats,
@@ -136,6 +142,7 @@ def simulate(
 
 __all__ = [
     "BoundingBox3D",
+    "CostBasedDispatcher",
     "Direction",
     "Dispatcher",
     "DistributionStats",
@@ -145,9 +152,11 @@ __all__ = [
     "ElevatorTickState",
     "EventLog",
     "EventType",
+    "FairCostDispatcher",
     "IdlePolicy",
     "InvalidAssignmentError",
     "PassengerEvent",
+    "PassengerProjection",
     "PassengerSnapshot",
     "RejectedRow",
     "Request",
@@ -181,6 +190,7 @@ __all__ = [
     "register_dispatcher",
     "register_idle_policy",
     "render_viewer_html",
+    "rollout_car",
     "run_simulation",
     "serves_trip",
     "simulate",
