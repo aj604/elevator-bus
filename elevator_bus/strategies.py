@@ -166,8 +166,44 @@ _IDLE_POLICY_REGISTRY: _StrategyRegistry[IdlePolicy] = _StrategyRegistry(
     "idle policy", IdlePolicy
 )
 
+
+def _create_cost_based() -> Dispatcher:
+    from elevator_bus.cost_dispatchers import CostBasedDispatcher
+
+    return CostBasedDispatcher()
+
+
+def _create_fair_cost() -> Dispatcher:
+    from elevator_bus.cost_dispatchers import FairCostDispatcher
+
+    return FairCostDispatcher()
+
+
+def _create_return_to_lobby() -> IdlePolicy:
+    from elevator_bus.idle_policies import ReturnToLobbyIdlePolicy
+
+    return ReturnToLobbyIdlePolicy()
+
+
+def _create_spread() -> IdlePolicy:
+    from elevator_bus.idle_policies import SpreadIdlePolicy
+
+    return SpreadIdlePolicy()
+
+
+def _create_adaptive() -> IdlePolicy:
+    from elevator_bus.idle_policies import AdaptiveIdlePolicy
+
+    return AdaptiveIdlePolicy()
+
+
 _DISPATCHER_REGISTRY.register(RoundRobinDispatcher.name, RoundRobinDispatcher)
+_DISPATCHER_REGISTRY.register("cost_based", _create_cost_based)
+_DISPATCHER_REGISTRY.register("fair_cost", _create_fair_cost)
 _IDLE_POLICY_REGISTRY.register(StayIdlePolicy.name, StayIdlePolicy)
+_IDLE_POLICY_REGISTRY.register("return_to_lobby", _create_return_to_lobby)
+_IDLE_POLICY_REGISTRY.register("spread", _create_spread)
+_IDLE_POLICY_REGISTRY.register("adaptive", _create_adaptive)
 
 
 def register_dispatcher(
@@ -228,3 +264,7 @@ def list_idle_policies() -> tuple[str, ...]:
 def resolve_idle_policy(value: IdlePolicy | str | None) -> IdlePolicy:
     """Resolve an idle policy instance, registered name, or default `StayIdlePolicy`."""
     return _IDLE_POLICY_REGISTRY.resolve(value, default_factory=StayIdlePolicy)
+
+
+# Import built-in spatial strategies so list_dispatchers() always sees them.
+from elevator_bus import spatial as _spatial  # noqa: E402, F401
