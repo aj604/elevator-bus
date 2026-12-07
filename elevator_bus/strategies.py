@@ -166,8 +166,29 @@ _IDLE_POLICY_REGISTRY: _StrategyRegistry[IdlePolicy] = _StrategyRegistry(
     "idle policy", IdlePolicy
 )
 
+def _create_return_to_lobby() -> IdlePolicy:
+    from elevator_bus.idle_policies import ReturnToLobbyIdlePolicy
+
+    return ReturnToLobbyIdlePolicy()
+
+
+def _create_spread() -> IdlePolicy:
+    from elevator_bus.idle_policies import SpreadIdlePolicy
+
+    return SpreadIdlePolicy()
+
+
+def _create_adaptive() -> IdlePolicy:
+    from elevator_bus.idle_policies import AdaptiveIdlePolicy
+
+    return AdaptiveIdlePolicy()
+
+
 _DISPATCHER_REGISTRY.register(RoundRobinDispatcher.name, RoundRobinDispatcher)
 _IDLE_POLICY_REGISTRY.register(StayIdlePolicy.name, StayIdlePolicy)
+_IDLE_POLICY_REGISTRY.register("return_to_lobby", _create_return_to_lobby)
+_IDLE_POLICY_REGISTRY.register("spread", _create_spread)
+_IDLE_POLICY_REGISTRY.register("adaptive", _create_adaptive)
 
 
 def register_dispatcher(
