@@ -680,6 +680,61 @@ def build_viewer_payload(event_log: EventLog) -> dict[str, Any]:
     }
 
 
+def _build_comparison_run_entry(
+    run_id: str,
+    label: str,
+    event_log: EventLog,
+) -> dict[str, Any]:
+    cfg = event_log.config
+    layout = compute_shaft_layout(cfg.num_elevators, cfg.num_floors)
+    building_layout = compute_building_layout(
+        cfg.num_elevators,
+        cfg.num_floors,
+        cfg.served_floors,
+    )
+    return {
+        "id": run_id,
+        "label": label,
+        "event_log": event_log.to_dict(),
+        "layout": layout.to_dict(),
+        "building_layout": building_layout.to_dict(),
+        "max_tick": len(event_log.ticks) - 1,
+    }
+
+
+def build_comparison_viewer_payload(
+    event_log_a: EventLog,
+    event_log_b: EventLog,
+    *,
+    label_a: str | None = None,
+    label_b: str | None = None,
+) -> dict[str, Any]:
+    """Build a JSON-serializable side-by-side comparison payload from two EventLogs."""
+    if not event_log_a.ticks:
+        raise ValueError("event_log_a must contain at least one tick snapshot")
+    if not event_log_b.ticks:
+        raise ValueError("event_log_b must contain at least one tick snapshot")
+
+    default_a = f"{event_log_a.dispatcher_name} / {event_log_a.idle_policy_name}"
+    default_b = f"{event_log_b.dispatcher_name} / {event_log_b.idle_policy_name}"
+    resolved_a = label_a or default_a
+    resolved_b = label_b or default_b
+    if not label_a and not label_b and resolved_a == resolved_b:
+        resolved_a = f"{resolved_a} (A)"
+        resolved_b = f"{resolved_b} (B)"
+
+    run_a = _build_comparison_run_entry("a", resolved_a, event_log_a)
+    run_b = _build_comparison_run_entry("b", resolved_b, event_log_b)
+    max_tick = max(run_a["max_tick"], run_b["max_tick"])
+
+    return {
+        "schema_version": 1,
+        "mode": "comparison",
+        "max_tick": max_tick,
+        "runs": [run_a, run_b],
+    }
+
+
 def _escape_inline_json(json_text: str) -> str:
     """Escape HTML-significant sequences inside an inline JSON `<script>` tag."""
     return (
@@ -751,16 +806,18 @@ def _wrap_orbit_controls_as_iife(orbit_src: str) -> str:
 
 
 @lru_cache(maxsize=1)
-def _load_inlined_assets() -> tuple[str, str, str, str]:
+def _load_inlined_assets() -> tuple[str, str, str, str, str]:
     three_raw = (_ASSETS_DIR / "three.module.min.js").read_text(encoding="utf-8")
     orbit_raw = (_ASSETS_DIR / "OrbitControls.js").read_text(encoding="utf-8")
     css_raw = (_ASSETS_DIR / "viewer.css").read_text(encoding="utf-8")
+    analytics_raw = (_ASSETS_DIR / "analytics.js").read_text(encoding="utf-8")
     js_raw = (_ASSETS_DIR / "viewer.js").read_text(encoding="utf-8")
 
     three_iife = _assert_safe_inline_js("three.module.min.js", _wrap_three_as_iife(three_raw))
     orbit_iife = _assert_safe_inline_js("OrbitControls.js", _wrap_orbit_controls_as_iife(orbit_raw))
+    analytics_js = _assert_safe_inline_js("analytics.js", analytics_raw)
     viewer_js = _assert_safe_inline_js("viewer.js", js_raw)
-    return three_iife, orbit_iife, css_raw, viewer_js
+    return three_iife, orbit_iife, css_raw, analytics_js, viewer_js
 
 
 def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
@@ -769,7 +826,7 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
     payload_json = _escape_inline_json(
         json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     )
-    three_iife, orbit_iife, css_raw, viewer_js = _load_inlined_assets()
+    three_iife, orbit_iife, css_raw, analytics_js, viewer_js = _load_inlined_assets()
 
     page_title = title or (
         f"elevator-bus · 3D Replay ({event_log.dispatcher_name} / {event_log.idle_policy_name})"
@@ -787,11 +844,11 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
   </style>
 </head>
 <body>
-  <div id="app">
+  <div id="app" data-view-mode="split" data-viewer-mode="single">
     <header id="topbar">
       <div class="brand-group">
         <span class="brand-title">elevator-bus</span>
-        <span class="brand-tag">3D Replay</span>
+        <span class="brand-tag" id="brand-mode-tag">Split View</span>
         <div class="meta-pills">
           <span class="pill"><span class="pill-label">Dispatcher</span><span id="meta-dispatcher"></span></span>
           <span class="pill"><span class="pill-label">Idle</span><span id="meta-idle"></span></span>
@@ -802,10 +859,19 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
 
       <div id="bank-pills" class="bank-pills"></div>
 
-      <div class="mode-actions">
-        <button type="button" id="btn-morph" class="btn btn-accent" title="Morph between 3D Core and Flat Wall (M)">Morph → Flat Wall (M)</button>
-        <button type="button" id="btn-toggle-ortho" class="btn" title="Switch Perspective / Orthographic projection">View: 3D Persp</button>
-        <button type="button" id="btn-cutaway" class="btn" title="Toggle Cutaway vs Ghost Dim when isolating a bank">Isolate: Ghost Dim</button>
+      <div class="topbar-right">
+        <div id="view-switcher" class="view-switcher" role="tablist" aria-label="Viewer layout mode">
+          <button type="button" id="btn-view-3d" class="view-tab" data-view-mode="3d" role="tab" aria-selected="false" title="Full 3D building view (1)">3D View</button>
+          <button type="button" id="btn-view-split" class="view-tab active" data-view-mode="split" role="tab" aria-selected="true" title="3D building + live analytical panel (2)">Split</button>
+          <button type="button" id="btn-view-dashboard" class="view-tab" data-view-mode="dashboard" role="tab" aria-selected="false" title="Full-viewport 2D mission-control dashboard (3)">2D Dashboard</button>
+        </div>
+
+        <div class="mode-actions" id="mode-actions-3d">
+          <button type="button" id="btn-toggle-controls" class="btn" title="Toggle 3D Camera Pins &amp; Roster drawer">3D Controls</button>
+          <button type="button" id="btn-morph" class="btn btn-accent" title="Morph between 3D Core and Flat Wall (M)">Morph → Flat Wall (M)</button>
+          <button type="button" id="btn-toggle-ortho" class="btn" title="Switch Perspective / Orthographic projection">View: 3D Persp</button>
+          <button type="button" id="btn-cutaway" class="btn" title="Toggle Cutaway vs Ghost Dim when isolating a bank">Isolate: Ghost Dim</button>
+        </div>
       </div>
     </header>
 
@@ -824,7 +890,6 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
         <button type="button" id="btn-follow-car" class="btn btn-sm">Follow</button>
         <button type="button" id="btn-clear-car" class="btn btn-sm" title="Clear selection">×</button>
       </div>
-
     </main>
 
     <aside id="hud-sidebar">
@@ -881,8 +946,126 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
         </div>
       </section>
 
-      <div id="stage-hint">Drag to orbit/pan · Scroll to zoom · Click car or floor rail · M morph · H hotspot · R reset</div>
+      <div id="stage-hint">Drag to orbit/pan · Scroll to zoom · Click car or floor rail · 1/2/3 view · M morph · H hotspot · R reset</div>
     </aside>
+
+    <section id="analytics-workspace" data-split-table="banks" aria-label="Live analytical overlay">
+      <section id="kpi-strip" aria-label="Live KPI summary">
+        <div class="kpi-card">
+          <div class="kpi-label">Avg Wait</div>
+          <div class="kpi-main"><span class="kpi-val" id="kpi-avg-wait">—</span></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">P95 Wait</div>
+          <div class="kpi-main"><span class="kpi-val" id="kpi-p95-wait">—</span></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Max Wait</div>
+          <div class="kpi-main"><span class="kpi-val" id="kpi-max-wait">0t</span></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Avg Total</div>
+          <div class="kpi-main"><span class="kpi-val" id="kpi-avg-total">—</span><span class="kpi-sub" id="kpi-p95-total">p95 —</span></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Delivered</div>
+          <div class="kpi-main"><span class="kpi-val ok" id="kpi-done">0/0</span><span class="kpi-sub" id="kpi-done-pct">—</span></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Active Queue</div>
+          <div class="kpi-main"><span class="kpi-val warn" id="kpi-queue">0</span><span class="kpi-sub" id="kpi-riding">0 riding</span></div>
+        </div>
+        <div class="kpi-card kpi-card-wide">
+          <div class="kpi-label">Missed / Idle</div>
+          <div class="kpi-main"><span class="kpi-val ok" id="kpi-missed">0</span><span class="kpi-sub" id="kpi-idle">0% idle</span></div>
+        </div>
+      </section>
+
+      <div id="dash-grid">
+        <section id="panel-matrix" class="a-panel">
+          <div class="a-panel-head">
+            <span class="a-panel-title">Live 2D Shaft × Floor Matrix</span>
+            <span class="a-panel-sub">Click bank header or car</span>
+          </div>
+          <div class="a-panel-body no-pad">
+            <canvas id="matrix-canvas" class="chart-canvas"></canvas>
+          </div>
+        </section>
+
+        <section id="panel-timespace" class="a-panel">
+          <div class="a-panel-head">
+            <span class="a-panel-title">Time–Space Trajectories</span>
+            <span class="a-panel-sub" id="ts-sub">Drag to scrub</span>
+          </div>
+          <div class="a-panel-body">
+            <canvas id="ts-canvas" class="chart-canvas"></canvas>
+          </div>
+        </section>
+
+        <div id="panel-bottom-mid">
+          <section id="panel-hist" class="a-panel">
+            <div class="a-panel-head">
+              <span class="a-panel-title">Distribution</span>
+              <div class="seg-tabs">
+                <button type="button" id="tab-wait" class="seg-btn active">Wait</button>
+                <button type="button" id="tab-total" class="seg-btn">Total</button>
+              </div>
+            </div>
+            <div class="a-panel-body">
+              <canvas id="hist-canvas" class="chart-canvas"></canvas>
+            </div>
+          </section>
+
+          <section id="panel-trend" class="a-panel">
+            <div class="a-panel-head">
+              <span class="a-panel-title">Queue &amp; Fleet Util</span>
+              <span class="a-panel-sub">Drag to scrub</span>
+            </div>
+            <div class="a-panel-body">
+              <canvas id="trend-canvas" class="chart-canvas"></canvas>
+            </div>
+          </section>
+        </div>
+
+        <div id="split-table-switcher" class="split-table-bar">
+          <div class="seg-tabs">
+            <button type="button" id="split-tab-banks" class="seg-btn active">Bank Performance</button>
+            <button type="button" id="split-tab-worst" class="seg-btn">Longest Waits (Live)</button>
+          </div>
+          <span class="a-panel-sub">Click row to filter / select</span>
+        </div>
+
+        <section id="panel-banks" class="a-panel">
+          <div class="a-panel-head">
+            <span class="a-panel-title">Bank Performance</span>
+            <span class="a-panel-sub">Click row to filter</span>
+          </div>
+          <div class="a-panel-body no-pad table-wrap">
+            <table class="a-table">
+              <thead>
+                <tr><th>Bank</th><th>Load</th><th>Q</th><th>Avg W</th><th>Max W</th><th>Miss</th><th>Idle</th></tr>
+              </thead>
+              <tbody id="bank-table-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="panel-worst" class="a-panel">
+          <div class="a-panel-head">
+            <span class="a-panel-title">Longest Waits (Live)</span>
+            <span class="a-panel-sub">Click to highlight car</span>
+          </div>
+          <div class="a-panel-body no-pad table-wrap">
+            <table class="a-table">
+              <thead>
+                <tr><th>Pax</th><th>Trip</th><th>Car</th><th>Wait</th><th>State</th></tr>
+              </thead>
+              <tbody id="worst-table-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </section>
 
     <footer id="hud-playback">
       <div class="transport-group">
@@ -919,12 +1102,335 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
     </footer>
   </div>
 
+  <div id="analytics-hover-tip"></div>
   <script id="elevator-bus-data" type="application/json">{payload_json}</script>
   <script>
 {three_iife}
   </script>
   <script>
 {orbit_iife}
+  </script>
+  <script>
+{analytics_js}
+  </script>
+  <script>
+{viewer_js}
+  </script>
+</body>
+</html>
+"""
+
+
+def render_comparison_viewer_html(
+    event_log_a: EventLog,
+    event_log_b: EventLog,
+    *,
+    label_a: str | None = None,
+    label_b: str | None = None,
+    title: str | None = None,
+) -> str:
+    """Render a self-contained offline side-by-side 3D + analytical comparison HTML page."""
+    payload = build_comparison_viewer_payload(
+        event_log_a,
+        event_log_b,
+        label_a=label_a,
+        label_b=label_b,
+    )
+    payload_json = _escape_inline_json(
+        json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    )
+    three_iife, orbit_iife, css_raw, analytics_js, viewer_js = _load_inlined_assets()
+
+    run_a_label = payload["runs"][0]["label"]
+    run_b_label = payload["runs"][1]["label"]
+    page_title = title or f"elevator-bus · Compare ({run_a_label} vs {run_b_label})"
+    safe_title = html_lib.escape(page_title)
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{safe_title}</title>
+  <style>
+{css_raw}
+  </style>
+</head>
+<body>
+  <div id="app" data-view-mode="split" data-viewer-mode="comparison">
+    <header id="topbar">
+      <div class="brand-group">
+        <span class="brand-title">elevator-bus</span>
+        <span class="brand-tag brand-tag-cmp" id="brand-mode-tag">Compare · Split</span>
+        <div class="meta-pills">
+          <span class="pill pill-run-a"><span class="run-dot run-dot-a"></span><span class="pill-label">A</span><span id="meta-run-a"></span><span id="meta-run-a-done" class="run-done-badge collapsed"></span></span>
+          <span class="pill pill-run-b"><span class="run-dot run-dot-b"></span><span class="pill-label">B</span><span id="meta-run-b"></span><span id="meta-run-b-done" class="run-done-badge collapsed"></span></span>
+          <span class="pill"><span class="pill-label">Building</span><span id="meta-building"></span></span>
+        </div>
+      </div>
+
+      <div id="bank-pills" class="bank-pills"></div>
+
+      <div class="topbar-right">
+        <div id="view-switcher" class="view-switcher" role="tablist" aria-label="Viewer layout mode">
+          <button type="button" id="btn-view-3d" class="view-tab" data-view-mode="3d" role="tab" aria-selected="false" title="Full 3D side-by-side view (1)">3D View</button>
+          <button type="button" id="btn-view-split" class="view-tab active" data-view-mode="split" role="tab" aria-selected="true" title="Side-by-side 3D + live comparison analytics (2)">Split</button>
+          <button type="button" id="btn-view-dashboard" class="view-tab" data-view-mode="dashboard" role="tab" aria-selected="false" title="Full-viewport 2D comparison dashboard (3)">2D Dashboard</button>
+        </div>
+
+        <div class="mode-actions" id="mode-actions-3d">
+          <button type="button" id="btn-toggle-controls" class="btn" title="Toggle 3D Camera Pins &amp; Run Summary drawer">3D Controls</button>
+          <button type="button" id="btn-morph" class="btn btn-accent" title="Morph both towers between 3D Core and Flat Wall (M)">Morph → Flat Wall (M)</button>
+          <button type="button" id="btn-toggle-ortho" class="btn" title="Switch Perspective / Orthographic projection">View: 3D Persp</button>
+          <button type="button" id="btn-cutaway" class="btn collapsed" title="Toggle Cutaway vs Ghost Dim">Isolate: Ghost Dim</button>
+        </div>
+      </div>
+    </header>
+
+    <aside id="floor-rail" aria-label="Paired floor queue heatmap">
+      <div class="rail-title">A | B</div>
+      <canvas id="floor-heat-canvas"></canvas>
+      <div id="floor-hover-tip">Click<br>floor</div>
+    </aside>
+
+    <main id="stage">
+      <div id="viewport"></div>
+      <div id="webgl-fallback" class="collapsed"></div>
+
+      <div id="selected-car-pill">
+        <span id="selected-car-text">A · E0</span>
+        <button type="button" id="btn-follow-car" class="btn btn-sm">Follow</button>
+        <button type="button" id="btn-clear-car" class="btn btn-sm" title="Clear selection">×</button>
+      </div>
+    </main>
+
+    <aside id="hud-sidebar">
+      <section class="hud-card">
+        <div class="section-header">
+          <span class="section-title">Camera Pins</span>
+          <button type="button" id="btn-add-pin" class="btn btn-toggle btn-primary" title="Save current camera viewpoint as a reusable pin">+ Pin View</button>
+        </div>
+        <div id="preset-pins" class="pin-grid">
+          <button type="button" id="btn-cam-iso" class="btn pin-btn" title="Both towers overview (R)">Full Tower</button>
+          <button type="button" id="btn-cam-front" class="btn pin-btn" title="Straight-on elevation">Front</button>
+          <button type="button" id="btn-cam-focus-a" class="btn pin-btn btn-focus-a" title="Frame Run A tower (A)">Focus A</button>
+          <button type="button" id="btn-cam-focus-b" class="btn pin-btn btn-focus-b" title="Frame Run B tower (B)">Focus B</button>
+          <button type="button" id="btn-cam-lobby" class="btn pin-btn" title="Ground floor lobby (F1)">Lobby F1</button>
+          <button type="button" id="btn-cam-mid" class="btn pin-btn" title="Mid-tower floors">Mid-Tower</button>
+          <button type="button" id="btn-cam-sky" class="btn pin-btn" title="Upper floors &amp; penthouse">Sky / Roof</button>
+          <button type="button" id="btn-cam-top" class="btn pin-btn" title="Overhead core plan">Top Plan</button>
+          <button type="button" id="btn-cam-hotspot" class="btn pin-btn btn-hotspot pin-span-2" title="Fly to floor with worst live queue across either run (H)">Hotspot</button>
+        </div>
+        <div id="custom-pins" class="custom-pins collapsed"></div>
+      </section>
+
+      <section class="hud-card">
+        <div class="section-header">
+          <span class="section-title">Runs</span>
+          <span class="section-hint">Click to focus</span>
+        </div>
+        <div id="cmp-sidebar-runs" class="cmp-sidebar-runs"></div>
+      </section>
+
+      <section class="hud-card">
+        <div class="section-header">
+          <span class="section-title">Legend</span>
+          <button type="button" id="btn-toggle-legend" class="btn btn-toggle">Hide</button>
+        </div>
+        <div id="legend-body" class="legend-group">
+          <div class="legend-items">
+            <span class="legend-item"><span class="legend-dot" style="background:#38bdf8"></span>Run A (Left)</span>
+            <span class="legend-item"><span class="legend-dot" style="background:#f59e0b"></span>Run B (Right)</span>
+          </div>
+          <div>
+            <div class="legend-bar legend-load-bar"></div>
+            <div class="legend-labels"><span>Car Load 0%</span><span>50%</span><span>100%</span></div>
+          </div>
+          <div>
+            <div class="legend-bar legend-wait-bar"></div>
+            <div class="legend-labels"><span>Fresh Wait</span><span>Urgent</span><span>Long Wait → Red</span></div>
+          </div>
+          <div class="legend-items">
+            <span class="legend-item"><span class="legend-dot" style="background:#64748b"></span>IDLE</span>
+            <span class="legend-item"><span class="legend-dot" style="background:#a855f7"></span>REPOS</span>
+            <span class="legend-item"><span class="legend-dot" style="background:#06b6d4"></span>MOVING</span>
+            <span class="legend-item"><span class="legend-dot" style="background:#f59e0b"></span>OPENING</span>
+            <span class="legend-item"><span class="legend-dot" style="background:#38bdf8"></span>ALIGHTING</span>
+            <span class="legend-item"><span class="legend-dot" style="background:#10b981"></span>BOARDING</span>
+            <span class="legend-item"><span class="legend-dot" style="background:#fb923c"></span>CLOSING</span>
+          </div>
+        </div>
+      </section>
+
+      <div id="stage-hint">Drag to orbit/pan · Scroll to zoom · Click car or floor rail · 1/2/3 view · A/B focus · M morph · H hotspot · R reset</div>
+    </aside>
+
+    <section id="analytics-workspace" data-compare-mode="true" aria-label="Live comparison analytical overlay">
+      <section id="cmp-kpi-strip" aria-label="Live head-to-head KPI delta summary">
+        <div class="kpi-card cmp-kpi-card">
+          <div class="cmp-kpi-top"><span class="kpi-label">Avg Wait</span><span class="cmp-delta delta-neutral" id="cmp-kpi-avg-wait-d">—</span></div>
+          <div class="cmp-kpi-vals"><span class="cmp-val-a" id="cmp-kpi-avg-wait-a">—</span><span class="cmp-val-b" id="cmp-kpi-avg-wait-b">—</span></div>
+        </div>
+        <div class="kpi-card cmp-kpi-card">
+          <div class="cmp-kpi-top"><span class="kpi-label">P95 Wait</span><span class="cmp-delta delta-neutral" id="cmp-kpi-p95-wait-d">—</span></div>
+          <div class="cmp-kpi-vals"><span class="cmp-val-a" id="cmp-kpi-p95-wait-a">—</span><span class="cmp-val-b" id="cmp-kpi-p95-wait-b">—</span></div>
+        </div>
+        <div class="kpi-card cmp-kpi-card">
+          <div class="cmp-kpi-top"><span class="kpi-label">Max Wait</span><span class="cmp-delta delta-neutral" id="cmp-kpi-max-wait-d">—</span></div>
+          <div class="cmp-kpi-vals"><span class="cmp-val-a" id="cmp-kpi-max-wait-a">0t</span><span class="cmp-val-b" id="cmp-kpi-max-wait-b">0t</span></div>
+        </div>
+        <div class="kpi-card cmp-kpi-card">
+          <div class="cmp-kpi-top"><span class="kpi-label">Avg Total</span><span class="cmp-delta delta-neutral" id="cmp-kpi-avg-total-d">—</span></div>
+          <div class="cmp-kpi-vals"><span class="cmp-val-a" id="cmp-kpi-avg-total-a">—</span><span class="cmp-val-b" id="cmp-kpi-avg-total-b">—</span></div>
+        </div>
+        <div class="kpi-card cmp-kpi-card">
+          <div class="cmp-kpi-top"><span class="kpi-label">Delivered</span><span class="cmp-delta delta-neutral" id="cmp-kpi-done-d">0</span></div>
+          <div class="cmp-kpi-vals"><span class="cmp-val-a" id="cmp-kpi-done-a">0/0</span><span class="cmp-val-b" id="cmp-kpi-done-b">0/0</span></div>
+        </div>
+        <div class="kpi-card cmp-kpi-card">
+          <div class="cmp-kpi-top"><span class="kpi-label">Missed</span><span class="cmp-delta delta-neutral" id="cmp-kpi-missed-d">0</span></div>
+          <div class="cmp-kpi-vals"><span class="cmp-val-a" id="cmp-kpi-missed-a">0</span><span class="cmp-val-b" id="cmp-kpi-missed-b">0</span></div>
+        </div>
+        <div class="kpi-card cmp-kpi-card kpi-card-wide">
+          <div class="cmp-kpi-top"><span class="kpi-label">Idle %</span><span class="cmp-delta delta-neutral" id="cmp-kpi-idle-d">0%</span></div>
+          <div class="cmp-kpi-vals"><span class="cmp-val-a" id="cmp-kpi-idle-a">0%</span><span class="cmp-val-b" id="cmp-kpi-idle-b">0%</span></div>
+        </div>
+      </section>
+
+      <div id="cmp-dash-grid">
+        <section id="panel-cmp-matrices" class="a-panel">
+          <div class="a-panel-head">
+            <span class="a-panel-title">Side-by-Side 2D Shaft Matrices</span>
+            <span class="a-panel-sub">Synced tick-for-tick</span>
+          </div>
+          <div class="a-panel-body no-pad cmp-matrix-pair">
+            <div class="cmp-matrix-col">
+              <div class="cmp-subhead cmp-subhead-a">
+                <span class="cmp-subhead-label"><span class="run-dot run-dot-a"></span><span id="cmp-matrix-a-title">Run A</span></span>
+                <span class="cmp-subhead-status" id="cmp-matrix-a-status"></span>
+              </div>
+              <div class="cmp-canvas-wrap"><canvas id="cmp-matrix-a-canvas" class="chart-canvas cmp-matrix-canvas"></canvas></div>
+            </div>
+            <div class="cmp-matrix-col">
+              <div class="cmp-subhead cmp-subhead-b">
+                <span class="cmp-subhead-label"><span class="run-dot run-dot-b"></span><span id="cmp-matrix-b-title">Run B</span></span>
+                <span class="cmp-subhead-status" id="cmp-matrix-b-status"></span>
+              </div>
+              <div class="cmp-canvas-wrap"><canvas id="cmp-matrix-b-canvas" class="chart-canvas cmp-matrix-canvas"></canvas></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="panel-cmp-timespace" class="a-panel">
+          <div class="a-panel-head">
+            <span class="a-panel-title">Paired Time–Space Trajectories</span>
+            <span class="a-panel-sub" id="cmp-ts-sub">Shared time axis · drag either chart to scrub</span>
+          </div>
+          <div class="a-panel-body cmp-ts-stack">
+            <div class="cmp-ts-row">
+              <div class="cmp-ts-tag cmp-ts-tag-a"><span class="run-dot run-dot-a"></span><span id="cmp-ts-a-label">Run A</span><span class="cmp-subhead-status" id="cmp-ts-a-status"></span></div>
+              <div class="cmp-canvas-wrap"><canvas id="cmp-ts-a-canvas" class="chart-canvas cmp-scrub-canvas"></canvas></div>
+            </div>
+            <div class="cmp-ts-row">
+              <div class="cmp-ts-tag cmp-ts-tag-b"><span class="run-dot run-dot-b"></span><span id="cmp-ts-b-label">Run B</span><span class="cmp-subhead-status" id="cmp-ts-b-status"></span></div>
+              <div class="cmp-canvas-wrap"><canvas id="cmp-ts-b-canvas" class="chart-canvas cmp-scrub-canvas"></canvas></div>
+            </div>
+          </div>
+        </section>
+
+        <div id="panel-cmp-bottom-mid">
+          <section id="panel-cmp-hist" class="a-panel">
+            <div class="a-panel-head">
+              <span class="a-panel-title">Distribution (A vs B)</span>
+              <div class="seg-tabs">
+                <button type="button" id="tab-wait" class="seg-btn active">Wait</button>
+                <button type="button" id="tab-total" class="seg-btn">Total</button>
+              </div>
+            </div>
+            <div class="a-panel-body">
+              <canvas id="cmp-hist-canvas" class="chart-canvas"></canvas>
+            </div>
+          </section>
+
+          <section id="panel-cmp-trend" class="a-panel">
+            <div class="a-panel-head">
+              <span class="a-panel-title">Queue Depth Overlay</span>
+              <span class="a-panel-sub" id="cmp-trend-sub">Drag to scrub</span>
+            </div>
+            <div class="a-panel-body">
+              <canvas id="cmp-trend-canvas" class="chart-canvas cmp-scrub-canvas"></canvas>
+            </div>
+          </section>
+        </div>
+
+        <section id="panel-cmp-table" class="a-panel">
+          <div class="a-panel-head">
+            <span class="a-panel-title">Head-to-Head Summary</span>
+            <span class="a-panel-sub">Live Δ (B − A)</span>
+          </div>
+          <div class="a-panel-body no-pad table-wrap">
+            <table class="a-table cmp-table">
+              <thead>
+                <tr>
+                  <th>Metric</th>
+                  <th class="col-a" id="cmp-tbl-head-a">Run A</th>
+                  <th class="col-b" id="cmp-tbl-head-b">Run B</th>
+                  <th>Δ (B−A)</th>
+                  <th>% Chg</th>
+                </tr>
+              </thead>
+              <tbody id="cmp-summary-table-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <footer id="hud-playback">
+      <div class="transport-group">
+        <button type="button" id="btn-step-back" class="btn btn-icon" title="Previous tick (Left Arrow)">-1</button>
+        <button type="button" id="btn-play" class="btn btn-primary" title="Play / Pause (Space)">Pause</button>
+        <button type="button" id="btn-step-fwd" class="btn btn-icon" title="Next tick (Right Arrow)">+1</button>
+      </div>
+
+      <div class="scrubber-group">
+        <input type="range" id="scrubber" min="0" max="0" step="0.05" value="0" aria-label="Simulation tick scrubber">
+        <span id="tick-readout">Tick 0 / 0</span>
+      </div>
+
+      <div class="speed-group">
+        <label class="speed-label" for="speed-select">Speed</label>
+        <select id="speed-select" aria-label="Playback speed (ticks per second)">
+          <option value="0.5">0.5 t/s</option>
+          <option value="1">1 t/s</option>
+          <option value="2" selected>2 t/s</option>
+          <option value="4">4 t/s</option>
+          <option value="8">8 t/s</option>
+          <option value="16">16 t/s</option>
+          <option value="32">32 t/s</option>
+        </select>
+      </div>
+
+      <div class="live-counts">
+        <span>Wait <strong id="count-waiting">0 | 0</strong></span>
+        <span>Ride <strong id="count-onboard">0 | 0</strong></span>
+        <span>Done <strong id="count-delivered">0 | 0</strong></span>
+      </div>
+
+      <span id="fps-chip">60 FPS</span>
+    </footer>
+  </div>
+
+  <div id="analytics-hover-tip"></div>
+  <script id="elevator-bus-data" type="application/json">{payload_json}</script>
+  <script>
+{three_iife}
+  </script>
+  <script>
+{orbit_iife}
+  </script>
+  <script>
+{analytics_js}
   </script>
   <script>
 {viewer_js}
@@ -946,6 +1452,30 @@ def write_viewer_html(
     return dest
 
 
+def write_comparison_viewer_html(
+    event_log_a: EventLog,
+    event_log_b: EventLog,
+    path: str | Path,
+    *,
+    label_a: str | None = None,
+    label_b: str | None = None,
+    title: str | None = None,
+) -> Path:
+    """Write a self-contained offline side-by-side comparison viewer HTML file to `path`."""
+    dest = Path(path)
+    write_text(
+        dest,
+        render_comparison_viewer_html(
+            event_log_a,
+            event_log_b,
+            label_a=label_a,
+            label_b=label_b,
+            title=title,
+        ),
+    )
+    return dest
+
+
 def extract_viewer_payload(html: str) -> dict[str, Any]:
     """Extract and parse the embedded JSON payload from a rendered viewer HTML string."""
     match = _PAYLOAD_SCRIPT_RE.search(html)
@@ -957,15 +1487,41 @@ def extract_viewer_payload(html: str) -> dict[str, Any]:
 def build_viewer_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m elevator_bus.viewer",
-        description="Render a self-contained offline 3D replay viewer HTML file from an EventLog JSON.",
+        description=(
+            "Render a self-contained offline 3D replay viewer HTML file from one EventLog JSON, "
+            "or a side-by-side comparison HTML file from two EventLog JSONs."
+        ),
     )
-    parser.add_argument("event_log_json", type=Path, help="Path to EventLog JSON produced by a simulation")
+    parser.add_argument(
+        "event_log_json",
+        type=Path,
+        help="Path to EventLog JSON produced by a simulation (Run A in comparison mode)",
+    )
+    parser.add_argument(
+        "event_log_b_json",
+        type=Path,
+        nargs="?",
+        default=None,
+        help="Optional second EventLog JSON (Run B) to render side-by-side comparison mode",
+    )
     parser.add_argument(
         "-o",
         "--out",
         type=Path,
         default=Path("viewer.html"),
         help="Output path for the self-contained viewer HTML (default: viewer.html)",
+    )
+    parser.add_argument(
+        "--label-a",
+        type=str,
+        default=None,
+        help="Optional display label for Run A (requires two EventLog JSON paths)",
+    )
+    parser.add_argument(
+        "--label-b",
+        type=str,
+        default=None,
+        help="Optional display label for Run B (requires two EventLog JSON paths)",
     )
     parser.add_argument(
         "--title",
@@ -976,23 +1532,48 @@ def build_viewer_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_viewer_parser()
-    args = parser.parse_args(argv)
+def _load_event_log_cli(parser: argparse.ArgumentParser, path: Path) -> EventLog:
     try:
-        raw = args.event_log_json.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8")
     except OSError as exc:
-        parser.error(f"cannot read {args.event_log_json}: {exc.strerror}")
+        parser.error(f"cannot read {path}: {exc.strerror}")
     except UnicodeDecodeError as exc:
-        parser.error(f"cannot read {args.event_log_json}: {exc}")
+        parser.error(f"cannot read {path}: {exc}")
 
     try:
         event_log = EventLog.from_json(raw)
     except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        parser.error(f"invalid event log JSON in {args.event_log_json}: {exc}")
+        parser.error(f"invalid event log JSON in {path}: {exc}")
 
-    out_path = write_viewer_html(event_log, args.out, title=args.title)
-    print(f"Wrote 3D replay viewer to {out_path}")
+    if not event_log.ticks:
+        parser.error(f"invalid event log JSON in {path}: EventLog must contain at least one tick snapshot")
+    return event_log
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_viewer_parser()
+    args = parser.parse_args(argv)
+
+    if args.event_log_b_json is None and (args.label_a is not None or args.label_b is not None):
+        parser.error("--label-a and --label-b require a second EventLog JSON path")
+
+    event_log_a = _load_event_log_cli(parser, args.event_log_json)
+
+    if args.event_log_b_json is None:
+        out_path = write_viewer_html(event_log_a, args.out, title=args.title)
+        print(f"Wrote 3D replay viewer to {out_path}")
+        return 0
+
+    event_log_b = _load_event_log_cli(parser, args.event_log_b_json)
+    out_path = write_comparison_viewer_html(
+        event_log_a,
+        event_log_b,
+        args.out,
+        label_a=args.label_a,
+        label_b=args.label_b,
+        title=args.title,
+    )
+    print(f"Wrote side-by-side comparison viewer to {out_path}")
     return 0
 
 
