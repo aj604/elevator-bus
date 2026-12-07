@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from elevator_bus.engine import InvalidAssignmentError, run_simulation
@@ -39,6 +40,17 @@ from elevator_bus.strategies import (
     IdlePolicy,
     RoundRobinDispatcher,
     StayIdlePolicy,
+    UnknownStrategyError,
+    create_dispatcher,
+    create_idle_policy,
+    list_dispatchers,
+    list_idle_policies,
+    register_dispatcher,
+    register_idle_policy,
+    resolve_dispatcher,
+    resolve_idle_policy,
+    unregister_dispatcher,
+    unregister_idle_policy,
 )
 from elevator_bus.viewer import (
     BoundingBox3D,
@@ -76,8 +88,8 @@ def simulate(
     starting_floors: Sequence[int] | None = None,
     served_floors: Sequence[Iterable[int]] | None = None,
     idle_prior_weights: Mapping[int, float] | None = None,
-    dispatcher: Dispatcher | None = None,
-    idle_policy: IdlePolicy | None = None,
+    dispatcher: Dispatcher | str | None = None,
+    idle_policy: IdlePolicy | str | None = None,
     config: SimulationConfig | None = None,
 ) -> EventLog:
     """Run an elevator simulation on a plain list of requests with sensible defaults."""
@@ -107,12 +119,19 @@ def simulate(
     else:
         config = SimulationConfig(timing=TimingConfig(**timing_kwargs), **config_kwargs)
 
-    return run_simulation(
+    log = run_simulation(
         requests,
         config=config,
-        dispatcher=dispatcher if dispatcher is not None else RoundRobinDispatcher(),
-        idle_policy=idle_policy if idle_policy is not None else StayIdlePolicy(),
+        dispatcher=resolve_dispatcher(dispatcher),
+        idle_policy=resolve_idle_policy(idle_policy),
     )
+    if isinstance(dispatcher, str) or isinstance(idle_policy, str):
+        log = replace(
+            log,
+            dispatcher_name=dispatcher if isinstance(dispatcher, str) else log.dispatcher_name,
+            idle_policy_name=idle_policy if isinstance(idle_policy, str) else log.idle_policy_name,
+        )
+    return log
 
 
 __all__ = [
@@ -141,10 +160,13 @@ __all__ = [
     "SystemSnapshot",
     "TickSnapshot",
     "TimingConfig",
+    "UnknownStrategyError",
     "WORKLOAD_GENERATORS",
     "build_viewer_payload",
     "compute_shaft_layout",
     "compute_summary",
+    "create_dispatcher",
+    "create_idle_policy",
     "format_positions_csv",
     "format_summary",
     "generate_down_peak",
@@ -152,12 +174,18 @@ __all__ = [
     "generate_tall_building_stress",
     "generate_up_peak",
     "generate_workload",
+    "list_dispatchers",
+    "list_idle_policies",
     "list_workload_regimes",
     "load_requests_csv",
+    "register_dispatcher",
+    "register_idle_policy",
     "render_viewer_html",
     "run_simulation",
     "serves_trip",
     "simulate",
+    "unregister_dispatcher",
+    "unregister_idle_policy",
     "write_positions_csv",
     "write_summary",
     "write_viewer_html",
