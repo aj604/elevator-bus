@@ -539,10 +539,11 @@ def compute_building_layout(
     grid_cols = max(1, math.ceil(math.sqrt(n_banks)))
     grid_rows = math.ceil(n_banks / grid_cols)
     max_bay_cars = max(len(rb["elevator_ids"]) for rb in raw_banks)
-    max_side_cars = (
-        max(1, math.ceil(max_bay_cars / 2))
-        if max_bay_cars > single_row_max
-        else max_bay_cars
+    max_side_cars = max(
+        math.ceil(len(rb["elevator_ids"]) / 2)
+        if len(rb["elevator_ids"]) > single_row_max
+        else len(rb["elevator_ids"])
+        for rb in raw_banks
     )
     cell_w = max_side_cars * pitch_x + 2.2
     cell_d = (
@@ -868,6 +869,7 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
 
         <div class="mode-actions" id="mode-actions-3d">
           <button type="button" id="btn-toggle-controls" class="btn" title="Toggle 3D Camera Pins &amp; Roster drawer">3D Controls</button>
+          <button type="button" id="btn-dest-mode" class="btn" title="Cycle 3D destination overlays: Auto / All / Focus / Off (D)">Dest: Auto</button>
           <button type="button" id="btn-morph" class="btn btn-accent" title="Morph between 3D Core and Flat Wall (M)">Morph → Flat Wall (M)</button>
           <button type="button" id="btn-toggle-ortho" class="btn" title="Switch Perspective / Orthographic projection">View: 3D Persp</button>
           <button type="button" id="btn-cutaway" class="btn" title="Toggle Cutaway vs Ghost Dim when isolating a bank">Isolate: Ghost Dim</button>
@@ -886,7 +888,10 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
       <div id="webgl-fallback" class="collapsed"></div>
 
       <div id="selected-car-pill">
-        <span id="selected-car-text">E0</span>
+        <div class="sel-car-main">
+          <span id="selected-car-text">E0</span>
+          <span id="selected-car-stops" class="sel-car-stops collapsed"></span>
+        </div>
         <button type="button" id="btn-follow-car" class="btn btn-sm">Follow</button>
         <button type="button" id="btn-clear-car" class="btn btn-sm" title="Clear selection">×</button>
       </div>
@@ -946,7 +951,7 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
         </div>
       </section>
 
-      <div id="stage-hint">Drag to orbit/pan · Scroll to zoom · Click car or floor rail · 1/2/3 view · M morph · H hotspot · R reset</div>
+      <div id="stage-hint">Drag to orbit/pan · Scroll to zoom · Hover/click pax or car · 1/2/3 view · D dest · M morph · H hotspot · R reset</div>
     </aside>
 
     <section id="analytics-workspace" data-split-table="banks" aria-label="Live analytical overlay">
@@ -1103,6 +1108,7 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
   </div>
 
   <div id="analytics-hover-tip"></div>
+  <div id="pax-hover-tip"></div>
   <script id="elevator-bus-data" type="application/json">{payload_json}</script>
   <script>
 {three_iife}
@@ -1180,6 +1186,7 @@ def render_comparison_viewer_html(
 
         <div class="mode-actions" id="mode-actions-3d">
           <button type="button" id="btn-toggle-controls" class="btn" title="Toggle 3D Camera Pins &amp; Run Summary drawer">3D Controls</button>
+          <button type="button" id="btn-dest-mode" class="btn" title="Cycle 3D destination overlays: Auto / All / Focus / Off (D)">Dest: Auto</button>
           <button type="button" id="btn-morph" class="btn btn-accent" title="Morph both towers between 3D Core and Flat Wall (M)">Morph → Flat Wall (M)</button>
           <button type="button" id="btn-toggle-ortho" class="btn" title="Switch Perspective / Orthographic projection">View: 3D Persp</button>
           <button type="button" id="btn-cutaway" class="btn collapsed" title="Toggle Cutaway vs Ghost Dim">Isolate: Ghost Dim</button>
@@ -1198,7 +1205,10 @@ def render_comparison_viewer_html(
       <div id="webgl-fallback" class="collapsed"></div>
 
       <div id="selected-car-pill">
-        <span id="selected-car-text">A · E0</span>
+        <div class="sel-car-main">
+          <span id="selected-car-text">A · E0</span>
+          <span id="selected-car-stops" class="sel-car-stops collapsed"></span>
+        </div>
         <button type="button" id="btn-follow-car" class="btn btn-sm">Follow</button>
         <button type="button" id="btn-clear-car" class="btn btn-sm" title="Clear selection">×</button>
       </div>
@@ -1262,7 +1272,7 @@ def render_comparison_viewer_html(
         </div>
       </section>
 
-      <div id="stage-hint">Drag to orbit/pan · Scroll to zoom · Click car or floor rail · 1/2/3 view · A/B focus · M morph · H hotspot · R reset</div>
+      <div id="stage-hint">Drag to orbit/pan · Scroll to zoom · Hover/click pax or car · 1/2/3 view · A/B focus · D dest · M morph · H hotspot · R reset</div>
     </aside>
 
     <section id="analytics-workspace" data-compare-mode="true" aria-label="Live comparison analytical overlay">
@@ -1422,6 +1432,7 @@ def render_comparison_viewer_html(
   </div>
 
   <div id="analytics-hover-tip"></div>
+  <div id="pax-hover-tip"></div>
   <script id="elevator-bus-data" type="application/json">{payload_json}</script>
   <script>
 {three_iife}

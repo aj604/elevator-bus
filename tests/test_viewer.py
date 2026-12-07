@@ -778,3 +778,52 @@ def test_comparison_handles_mismatched_buildings_empty_and_zero_dwell() -> None:
     single_html = render_viewer_html(empty_small)
     assert 'data-viewer-mode="single"' in single_html
     assert 'data-viewer-mode="comparison"' in html
+
+
+def test_building_layout_mixed_5_and_4_car_banks_non_overlapping() -> None:
+    # Regression test (PR #22 nit): a 5-car bay (> single_row_max=4, splits to 3+2 -> side=3)
+    # paired with a 4-car bay (<= single_row_max=4, single row -> side=4) must size cell_w
+    # from per-bank max_side_cars (4), not ceil(5/2)=3, so tight bay_gap_x=0.5 never overlaps.
+    low = list(range(1, 11))
+    high = [1, *range(11, 21)]
+    served = [low] * 5 + [high] * 4
+    _assert_building_layout_non_overlapping(
+        9,
+        20,
+        served,
+        single_row_max=4,
+        bay_gap_x=0.5,
+    )
+
+
+def test_viewer_destination_visibility_controls_and_offline_safety() -> None:
+    reqs = [
+        Request(0, "p1", 1, 8),
+        Request(0, "p2", 1, 10),
+        Request(2, "p3", 9, 2),
+    ]
+    log_a = simulate(reqs, num_floors=12, num_elevators=4, capacity=4)
+    log_b = simulate(reqs, num_floors=12, num_elevators=4, capacity=4, starting_floors=(1, 4, 8, 12))
+
+    single_html = render_viewer_html(log_a)
+    cmp_html = render_comparison_viewer_html(log_a, log_b)
+
+    for label, html in (("single", single_html), ("comparison", cmp_html)):
+        for token in (
+            'id="btn-dest-mode"',
+            'id="selected-car-stops"',
+            'id="pax-hover-tip"',
+            "getCarDestinationsAtTick",
+            "getFloorQueueDestinations",
+            "buildNextStopTable",
+            "computeBoundingSphere",
+            "pendingCameraReframe",
+            "@media (max-width: 860px)",
+        ):
+            assert token in html, f"Missing {token} in {label} viewer HTML"
+
+        assert not re.search(r"<script[^>]+src=", html, re.IGNORECASE)
+        assert not re.search(r"<link[^>]+href=", html, re.IGNORECASE)
+        urls = re.findall(r"https?://[^\s'\"<>)]+", html)
+        non_xmlns = [u for u in urls if u != "http://www.w3.org/1999/xhtml"]
+        assert non_xmlns == [], f"Unexpected external URLs in {label} viewer HTML: {non_xmlns}"

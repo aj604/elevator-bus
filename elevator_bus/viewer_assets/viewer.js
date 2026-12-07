@@ -23,6 +23,20 @@
   const IDLE_CAR_COLOR = new THREE.Color("#475569");
   const REPOS_CAR_COLOR = new THREE.Color("#7c3aed");
   const DIM_COLOR = new THREE.Color("#131c2e");
+  const DEST_UP_COLOR = new THREE.Color("#2dd4bf");
+  const DEST_DOWN_COLOR = new THREE.Color("#fbbf24");
+  const DEST_DROP_COLOR = new THREE.Color("#34d399");
+  const DEST_PICK_COLOR = new THREE.Color("#f59e0b");
+  const DEST_NEXT_COLOR = new THREE.Color("#38bdf8");
+  const DEST_REPOS_COLOR = new THREE.Color("#a78bfa");
+  const DEST_SEL_COLOR = new THREE.Color("#f8fafc");
+  const DEST_MODES = ["auto", "all", "focus", "off"];
+  const DEST_MODE_LABELS = {
+    auto: "Dest: Auto",
+    all: "Dest: All",
+    focus: "Dest: Focus",
+    off: "Dest: Off",
+  };
 
   function sampleLoadColor(ratio, out) {
     const r = Math.max(0, Math.min(1, ratio));
@@ -269,6 +283,7 @@
     const loadArr = run.loadArr;
     const doorArr = run.doorArr;
     const dirArr = run.dirArr;
+    const nextStopFloor = run.nextStopFloor;
     const passengers = run.passengers;
     const phaseRuns = run.phaseRuns;
     const isExpressCar = run.isExpressCar;
@@ -600,7 +615,87 @@
     paxHeadMesh.frustumCulled = false;
     rootGroup.add(paxHeadMesh);
 
+    // 9) INSTANCED DESTINATION VISIBILITY (shaft traces, target sills, selected stops, pax dir pips)
+    const destBeamMesh = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(0.11, 1.0, 0.11),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.46,
+        depthWrite: false,
+      }),
+      Math.max(1, numElevators)
+    );
+    destBeamMesh.count = 0;
+    destBeamMesh.frustumCulled = false;
+    rootGroup.add(destBeamMesh);
+
+    const destMarkerMesh = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(carW * 0.94, 0.12, 0.2),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.8,
+        depthWrite: false,
+      }),
+      Math.max(1, numElevators)
+    );
+    destMarkerMesh.count = 0;
+    destMarkerMesh.frustumCulled = false;
+    rootGroup.add(destMarkerMesh);
+
+    const focusStopMesh = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(carW + 0.28, 0.12, carD + 0.28),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.54,
+        depthWrite: false,
+      }),
+      Math.max(1, numFloors * 2)
+    );
+    focusStopMesh.count = 0;
+    focusStopMesh.frustumCulled = false;
+    rootGroup.add(focusStopMesh);
+
+    const paxDirMesh = new THREE.InstancedMesh(
+      new THREE.ConeGeometry(0.095, 0.22, 4),
+      new THREE.MeshBasicMaterial({ color: 0xffffff }),
+      maxPax
+    );
+    paxDirMesh.count = 0;
+    paxDirMesh.frustumCulled = false;
+    rootGroup.add(paxDirMesh);
+
+    const paxHoverBeamMat = new THREE.MeshBasicMaterial({
+      color: 0x2dd4bf,
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+    });
+    const paxHoverBeam = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.055, 0.055, 1.0, 6),
+      paxHoverBeamMat
+    );
+    paxHoverBeam.visible = false;
+    rootGroup.add(paxHoverBeam);
+
+    const paxHoverRingMat = new THREE.MeshBasicMaterial({
+      color: 0x2dd4bf,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    });
+    const paxHoverRing = new THREE.Mesh(
+      new THREE.BoxGeometry(carW + 0.42, 0.14, carD + 0.42),
+      paxHoverRingMat
+    );
+    paxHoverRing.visible = false;
+    rootGroup.add(paxHoverRing);
+
     // Pre-allocated scratch buffers
+    const paxInstanceRefs = new Array(maxPax);
+    const paxInstancePos = new Float32Array(maxPax * 3);
     const carCurrentY = new Float32Array(numElevators);
     const bankFloorWaitCount = new Int32Array(numBanks * numFloors);
     const bankFloorMaxWait = new Float32Array(numBanks * numFloors);
@@ -793,7 +888,20 @@
       }
     }
 
-    function uploadPassengerInstance(idx, x, bodyY, headY, z, sx, sy, sz, bodyCol, headCol) {
+    function uploadPassengerInstance(
+      idx,
+      x,
+      bodyY,
+      headY,
+      z,
+      sx,
+      sy,
+      sz,
+      bodyCol,
+      headCol,
+      passenger,
+      status
+    ) {
       scratchObj.position.set(x, bodyY, z);
       scratchObj.rotation.set(0, 0, 0);
       scratchObj.scale.set(sx, sy, sz);
@@ -805,6 +913,11 @@
       scratchObj.updateMatrix();
       paxHeadMesh.setMatrixAt(idx, scratchObj.matrix);
       paxHeadMesh.setColorAt(idx, headCol);
+
+      paxInstanceRefs[idx] = { passenger, status };
+      paxInstancePos[idx * 3] = x;
+      paxInstancePos[idx * 3 + 1] = bodyY;
+      paxInstancePos[idx * 3 + 2] = z;
     }
 
     function findHotspotQueue() {
@@ -837,6 +950,8 @@
       const controls = frameOpts.controls;
       const followVec = frameOpts.followVec;
       const tickChanged = frameOpts.tickChanged;
+      const destMode = frameOpts.destMode || "auto";
+      const hoveredPax = frameOpts.hoveredPax || null;
       const onSelectedCarText = frameOpts.onSelectedCarText;
       const onCarTickUi = frameOpts.onCarTickUi;
 
@@ -860,6 +975,7 @@
 
       bankLoadSum.fill(0);
       let selVisible = false;
+      let destIdx = 0;
 
       // 1) Update all instanced elevator cars
       for (let e = 0; e < numElevators; e++) {
@@ -876,6 +992,7 @@
         const load = loadArr[base0 + e];
         const dCode = doorArr[base0 + e];
         const dir = dirArr[base0 + e];
+        const nextStop = nextStopFloor ? nextStopFloor[base0 + e] : 0;
         bankLoadSum[bankId] += load;
 
         shaftPos(e, m, sPos);
@@ -966,12 +1083,50 @@
         dirMesh.setMatrixAt(e, scratchObj.matrix);
         dirMesh.setColorAt(e, scratchColor2);
 
+        // Next-stop shaft trace & glowing target landing marker (InstancedMesh, zero text)
+        const isSelCar = e === selectedCar;
+        const wantsDest =
+          destMode !== "off" &&
+          !hidden &&
+          nextStop > 0 &&
+          dCode !== DOOR_CODES.IDLE &&
+          Math.abs(nextStop - interpFloor) > 0.08 &&
+          (isSelCar ||
+            destMode === "all" ||
+            (destMode === "auto" && (isSmallBuilding || isolatedBank === bankId)));
+        if (wantsDest) {
+          const curMidY = yPos + carH * 0.5;
+          const targetMidY = (nextStop - 1) * floorHeight + carH * 0.5;
+          const spanY = Math.max(0.15, Math.abs(targetMidY - curMidY));
+          const beamZ = sPos.z + sPos.facing * (carD * 0.5 + 0.14);
+          const beamThick = isSelCar ? 1.55 : destMode === "all" && !isSmallBuilding ? 0.72 : 1.0;
+
+          if (isSelCar) scratchColor.copy(DEST_SEL_COLOR);
+          else if (dimmed) scratchColor.copy(DIM_COLOR);
+          else if (dCode === DOOR_CODES.REPOSITIONING) scratchColor.copy(DEST_REPOS_COLOR);
+          else scratchColor.copy(DEST_NEXT_COLOR);
+
+          scratchObj.position.set(sPos.x, (curMidY + targetMidY) * 0.5, beamZ);
+          scratchObj.rotation.set(0, 0, 0);
+          scratchObj.scale.set(beamThick, spanY, beamThick);
+          scratchObj.updateMatrix();
+          destBeamMesh.setMatrixAt(destIdx, scratchObj.matrix);
+          destBeamMesh.setColorAt(destIdx, scratchColor);
+
+          scratchObj.position.set(sPos.x, (nextStop - 1) * floorHeight + 0.11, beamZ);
+          scratchObj.scale.set(isSelCar ? 1.06 : 0.92, isSelCar ? 1.35 : 1.0, 1.0);
+          scratchObj.updateMatrix();
+          destMarkerMesh.setMatrixAt(destIdx, scratchObj.matrix);
+          destMarkerMesh.setColorAt(destIdx, scratchColor);
+          destIdx++;
+        }
+
         // Selected car wireframe + live badge + smooth camera follow
-        if (e === selectedCar) {
+        if (isSelCar) {
           selVisible = !hidden;
           selRing.position.set(sPos.x, yPos + carH * 0.5, sPos.z);
           if (onSelectedCarText) {
-            onSelectedCarText(e, bankId, f0, load, dCode);
+            onSelectedCarText(e, bankId, f0, load, dCode, nextStop, clampedU);
           }
           if (followCar && controls && followVec) {
             followVec.set(sPos.x + getOffsetX(m), yPos + carH * 0.5, sPos.z);
@@ -980,10 +1135,57 @@
         }
 
         if (tickChanged && onCarTickUi) {
-          onCarTickUi(e, f0, load, dCode);
+          onCarTickUi(e, f0, load, dCode, nextStop);
         }
       }
       selRing.visible = selVisible;
+
+      destBeamMesh.count = destIdx;
+      destMarkerMesh.count = destIdx;
+      if (destIdx > 0) {
+        destBeamMesh.instanceMatrix.needsUpdate = true;
+        destBeamMesh.instanceColor.needsUpdate = true;
+        destMarkerMesh.instanceMatrix.needsUpdate = true;
+        destMarkerMesh.instanceColor.needsUpdate = true;
+      }
+
+      // Selected car full stop rings (onboard drop-offs in mint + assigned pickups in amber)
+      let fStopIdx = 0;
+      if (selectedCar >= 0 && selectedCar < numElevators && destMode !== "off") {
+        const selBankId = shafts[selectedCar].bank_id;
+        const selHidden = isolatedBank >= 0 && selBankId !== isolatedBank && cutawayMode;
+        if (!selHidden) {
+          const destInfo = EA.getCarDestinationsAtTick(run, selectedCar, clampedU);
+          shaftPos(selectedCar, m, sPos);
+          const dropSet = new Set(destInfo.onboardDests);
+          for (let k = 0; k < destInfo.onboardDests.length; k++) {
+            const fl = destInfo.onboardDests[k];
+            scratchObj.position.set(sPos.x, (fl - 1) * floorHeight + 0.09, sPos.z);
+            scratchObj.rotation.set(0, 0, 0);
+            scratchObj.scale.set(1, 1, 1);
+            scratchObj.updateMatrix();
+            focusStopMesh.setMatrixAt(fStopIdx, scratchObj.matrix);
+            focusStopMesh.setColorAt(fStopIdx, DEST_DROP_COLOR);
+            fStopIdx++;
+          }
+          for (let k = 0; k < destInfo.pickupFloors.length; k++) {
+            const fl = destInfo.pickupFloors[k];
+            const yOff = dropSet.has(fl) ? 0.24 : 0.09;
+            scratchObj.position.set(sPos.x, (fl - 1) * floorHeight + yOff, sPos.z);
+            scratchObj.rotation.set(0, 0, 0);
+            scratchObj.scale.set(0.96, 1, 0.96);
+            scratchObj.updateMatrix();
+            focusStopMesh.setMatrixAt(fStopIdx, scratchObj.matrix);
+            focusStopMesh.setColorAt(fStopIdx, DEST_PICK_COLOR);
+            fStopIdx++;
+          }
+        }
+      }
+      focusStopMesh.count = fStopIdx;
+      if (fStopIdx > 0) {
+        focusStopMesh.instanceMatrix.needsUpdate = true;
+        focusStopMesh.instanceColor.needsUpdate = true;
+      }
 
       carBodyMesh.instanceMatrix.needsUpdate = true;
       carBodyMesh.instanceColor.needsUpdate = true;
@@ -1011,6 +1213,7 @@
       onboardSlots.fill(0);
 
       let activeIdx = 0;
+      let paxDirIdx = 0;
       let waitingTotal = 0;
       let onboardTotal = 0;
       let deliveredTotal = 0;
@@ -1047,7 +1250,9 @@
                 fade,
                 fade,
                 ALIGHT_MINT,
-                ALIGHT_MINT
+                ALIGHT_MINT,
+                p,
+                "alighting"
               );
             }
           }
@@ -1116,8 +1321,24 @@
                 1,
                 1,
                 scratchColor,
-                headColorTmp
+                headColorTmp,
+                p,
+                "waiting"
               );
+
+              // Subtle UP/DOWN direction micro-pip floating above waiting passenger
+              if (destMode !== "off" && p.dest !== p.source) {
+                scratchObj.position.set(wx, wy + 1.18, wz);
+                scratchObj.rotation.set(p.dest < p.source ? Math.PI : 0, 0, 0);
+                scratchObj.scale.set(1, 1, 1);
+                scratchObj.updateMatrix();
+                paxDirMesh.setMatrixAt(paxDirIdx, scratchObj.matrix);
+                paxDirMesh.setColorAt(
+                  paxDirIdx,
+                  dimmed ? DIM_COLOR : p.dest > p.source ? DEST_UP_COLOR : DEST_DOWN_COLOR
+                );
+                paxDirIdx++;
+              }
             }
           }
         } else {
@@ -1149,7 +1370,9 @@
                 0.88,
                 0.86,
                 scratchColor,
-                headColorTmp
+                headColorTmp,
+                p,
+                "riding"
               );
             }
           }
@@ -1158,12 +1381,59 @@
 
       paxBodyMesh.count = activeIdx;
       paxHeadMesh.count = activeIdx;
+      paxDirMesh.count = paxDirIdx;
       if (activeIdx > 0) {
         paxBodyMesh.instanceMatrix.needsUpdate = true;
         paxBodyMesh.instanceColor.needsUpdate = true;
         paxHeadMesh.instanceMatrix.needsUpdate = true;
         paxHeadMesh.instanceColor.needsUpdate = true;
       }
+      if (paxDirIdx > 0) {
+        paxDirMesh.instanceMatrix.needsUpdate = true;
+        paxDirMesh.instanceColor.needsUpdate = true;
+      }
+
+      // Single clean 3D destination guide beam + target floor ring for hovered passenger
+      let showHoverGuide = false;
+      if (hoveredPax && hoveredPax.passenger && activeIdx > 0) {
+        let matchIdx = -1;
+        const hintIdx = hoveredPax.instanceId;
+        if (
+          hintIdx >= 0 &&
+          hintIdx < activeIdx &&
+          paxInstanceRefs[hintIdx] &&
+          paxInstanceRefs[hintIdx].passenger === hoveredPax.passenger
+        ) {
+          matchIdx = hintIdx;
+        } else {
+          for (let k = 0; k < activeIdx; k++) {
+            if (paxInstanceRefs[k] && paxInstanceRefs[k].passenger === hoveredPax.passenger) {
+              matchIdx = k;
+              break;
+            }
+          }
+        }
+        if (matchIdx >= 0) {
+          const p = hoveredPax.passenger;
+          const px = paxInstancePos[matchIdx * 3];
+          const py = paxInstancePos[matchIdx * 3 + 1];
+          const pz = paxInstancePos[matchIdx * 3 + 2];
+          const destY = (p.dest - 1) * floorHeight + 0.14;
+          const guideHex = p.dest >= p.source ? 0x2dd4bf : 0xfbbf24;
+          paxHoverBeamMat.color.setHex(guideHex);
+          paxHoverRingMat.color.setHex(guideHex);
+
+          const beamH = Math.max(0.25, Math.abs(destY - py));
+          paxHoverBeam.position.set(px, (py + destY) * 0.5, pz);
+          paxHoverBeam.scale.set(1, beamH, 1);
+
+          shaftPos(p.elevatorId, m, sPos);
+          paxHoverRing.position.set(sPos.x, destY, sPos.z);
+          showHoverGuide = true;
+        }
+      }
+      paxHoverBeam.visible = showHoverGuide;
+      paxHoverRing.visible = showHoverGuide;
 
       // 3) Update Instanced Floor Queue Heatbars
       let hbIdx = 0;
@@ -1219,6 +1489,9 @@
       run,
       rootGroup,
       carBodyMesh,
+      paxBodyMesh,
+      paxHeadMesh,
+      getPaxRef: (idx) => (idx >= 0 && idx < paxBodyMesh.count ? paxInstanceRefs[idx] : null),
       selRing,
       floorWaitCount,
       floorMaxWait,
@@ -1460,6 +1733,10 @@
       selectedCar: -1,
       followCar: false,
       cutawayMode: false,
+      destMode: "auto", // "auto" | "all" | "focus" | "off"
+      hoveredPax: null, // { runIdx, passenger, status, instanceId } | null
+      pendingCameraReframe: false,
+      pendingFloorFocus: null,
       lastUiTick: -1,
       fpsFrames: 0,
       fpsAccum: 0,
@@ -1931,8 +2208,16 @@
     // ---- Bank / Run / Car Selection ----
     const selCarPill = document.getElementById("selected-car-pill");
     const selCarText = document.getElementById("selected-car-text");
+    const selCarStops = document.getElementById("selected-car-stops");
+    const paxHoverTip = document.getElementById("pax-hover-tip");
     const btnFollowCar = document.getElementById("btn-follow-car");
     const btnClearCar = document.getElementById("btn-clear-car");
+
+    function clearHoveredPax() {
+      state.hoveredPax = null;
+      if (paxHoverTip) paxHoverTip.style.display = "none";
+      if (renderer && renderer.domElement) renderer.domElement.style.cursor = "";
+    }
 
     function syncFollowButton() {
       if (!btnFollowCar) return;
@@ -1949,7 +2234,12 @@
         p.el.classList.toggle("active", p.focusIdx === focusIdx);
       }
       if (renderer && state.viewMode !== "dashboard") {
+        state.pendingCameraReframe = false;
+        state.pendingFloorFocus = null;
         frameCamera(state.isOrtho ? "front" : "iso", -1, floorFocus, false, null, focusIdx);
+      } else if (renderer) {
+        state.pendingCameraReframe = true;
+        state.pendingFloorFocus = floorFocus;
       }
     }
 
@@ -1957,6 +2247,28 @@
       if (isComparison) return;
       state.isolatedBank = bankId;
       state.followCar = false;
+
+      // Active bank filter takes precedence over a selected car in another bank
+      if (
+        state.selectedCar >= 0 &&
+        bankId >= 0 &&
+        primaryRun.shafts[state.selectedCar] &&
+        primaryRun.shafts[state.selectedCar].bank_id !== bankId
+      ) {
+        state.selectedRun = -1;
+        state.selectedCar = -1;
+        for (let i = 0; i < primaryRun.numElevators; i++) {
+          if (carChipEls[i]) carChipEls[i].chip.classList.remove("selected");
+          if (rosterCells[i]) rosterCells[i].row.classList.remove("selected");
+        }
+        if (selCarPill) selCarPill.classList.remove("visible");
+        if (selCarStops) {
+          selCarStops.textContent = "";
+          selCarStops.classList.add("collapsed");
+        }
+        for (const bldg of buildings) bldg.selRing.visible = false;
+      }
+
       syncFollowButton();
       for (const p of bankPillEls) {
         p.el.classList.toggle("active", p.bankId === bankId);
@@ -1968,8 +2280,15 @@
         if (iso) bankCardEls[i].card.classList.add("expanded");
       }
       buildings[0].invalidateGeometry();
-      if (shouldFrame && renderer && state.viewMode !== "dashboard") {
-        frameCamera(state.isOrtho ? "front" : "iso", bankId);
+      if (shouldFrame && renderer) {
+        if (state.viewMode !== "dashboard") {
+          state.pendingCameraReframe = false;
+          state.pendingFloorFocus = null;
+          frameCamera(state.isOrtho ? "front" : "iso", bankId);
+        } else {
+          state.pendingCameraReframe = true;
+          state.pendingFloorFocus = null;
+        }
       }
       if (analyticsCtrl) {
         analyticsCtrl.update(state.currentTick, {
@@ -2010,6 +2329,10 @@
         }
       } else {
         if (selCarPill) selCarPill.classList.remove("visible");
+        if (selCarStops) {
+          selCarStops.textContent = "";
+          selCarStops.classList.add("collapsed");
+        }
         state.followCar = false;
         syncFollowButton();
         for (const bldg of buildings) bldg.selRing.visible = false;
@@ -2046,33 +2369,150 @@
       btnClearCar.addEventListener("click", () => selectCar(-1, -1));
     }
 
-    // Raycast click on instanced elevator cars across 1 or 2 buildings
+    // Raycast click & hover on instanced elevator cars and 3D passengers across 1 or 2 buildings
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     let downXY = null;
+    let isPointerDown = false;
+    let lastPaxHoverMs = 0;
+
+    function refreshPickBounds(meshes) {
+      for (let i = 0; i < meshes.length; i++) {
+        const mesh = meshes[i];
+        mesh.boundingSphere = null;
+        mesh.boundingBox = null;
+        if (mesh.count > 0 && typeof mesh.computeBoundingSphere === "function") {
+          mesh.computeBoundingSphere();
+        }
+      }
+    }
+
     if (renderer) {
-      const pickMeshes = buildings.map((b) => b.carBodyMesh);
+      const carPickMeshes = buildings.map((b) => b.carBodyMesh);
+      const paxPickEntries = [];
+      for (let rIdx = 0; rIdx < buildings.length; rIdx++) {
+        paxPickEntries.push({ runIdx: rIdx, mesh: buildings[rIdx].paxBodyMesh });
+        paxPickEntries.push({ runIdx: rIdx, mesh: buildings[rIdx].paxHeadMesh });
+      }
+      const paxPickMeshes = paxPickEntries.map((entry) => entry.mesh);
+      const meshToPaxRun = new Map(paxPickEntries.map((entry) => [entry.mesh, entry.runIdx]));
+
       renderer.domElement.addEventListener("pointerdown", (ev) => {
+        isPointerDown = true;
         downXY = [ev.clientX, ev.clientY];
+        clearHoveredPax();
       });
-      renderer.domElement.addEventListener("pointerup", (ev) => {
-        if (!downXY) return;
-        if (Math.hypot(ev.clientX - downXY[0], ev.clientY - downXY[1]) > 5) return;
+
+      renderer.domElement.addEventListener("pointermove", (ev) => {
+        if (isPointerDown || state.viewMode === "dashboard") {
+          clearHoveredPax();
+          return;
+        }
+        const now = performance.now();
+        if (now - lastPaxHoverMs < 28) return;
+        lastPaxHoverMs = now;
+
+        const activePaxMeshes = [];
+        for (let i = 0; i < paxPickMeshes.length; i++) {
+          if (paxPickMeshes[i].count > 0) activePaxMeshes.push(paxPickMeshes[i]);
+        }
+        if (activePaxMeshes.length === 0) {
+          clearHoveredPax();
+          return;
+        }
+
         const rect = renderer.domElement.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
         pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
         pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
         raycaster.setFromCamera(pointer, activeCam);
-        const hits = raycaster.intersectObjects(pickMeshes, false);
+        refreshPickBounds(activePaxMeshes);
+        const hits = raycaster.intersectObjects(activePaxMeshes, false);
+
         if (hits.length > 0 && hits[0].instanceId != null) {
-          const hitRunIdx = pickMeshes.indexOf(hits[0].object);
-          if (hitRunIdx >= 0) {
-            selectCar(hitRunIdx, hits[0].instanceId, false);
+          const hitRunIdx = meshToPaxRun.get(hits[0].object);
+          const ref = hitRunIdx != null ? buildings[hitRunIdx].getPaxRef(hits[0].instanceId) : null;
+          if (ref && ref.passenger) {
+            const p = ref.passenger;
+            const run = runs[hitRunIdx];
+            const clampedU = Math.max(0, Math.min(run.maxTick, state.currentTick));
+            state.hoveredPax = {
+              runIdx: hitRunIdx,
+              passenger: p,
+              status: ref.status,
+              instanceId: hits[0].instanceId,
+            };
+            renderer.domElement.style.cursor = "pointer";
+            if (paxHoverTip) {
+              const prefix = isComparison ? (hitRunIdx === 0 ? "A · " : "B · ") : "";
+              const arrow = p.dest > p.source ? "↑" : p.dest < p.source ? "↓" : "•";
+              let line;
+              if (ref.status === "riding") {
+                line = `${prefix}${p.id} · Riding E${p.elevatorId} · F${p.source} → F${p.dest} (${arrow})`;
+              } else if (ref.status === "alighting") {
+                line = `${prefix}${p.id} · Arrived F${p.dest} via E${p.elevatorId}`;
+              } else {
+                const waitT = Math.round(Math.max(0, clampedU - p.reqTick));
+                line = `${prefix}${p.id} · F${p.source} → F${p.dest} (${arrow}) · Car E${p.elevatorId} · Wait ${waitT}t`;
+              }
+              paxHoverTip.textContent = line;
+              paxHoverTip.style.display = "block";
+              const tipW = paxHoverTip.offsetWidth || 220;
+              const tipH = paxHoverTip.offsetHeight || 28;
+              const left = Math.min(window.innerWidth - tipW - 10, ev.clientX + 14);
+              const top = Math.max(8, Math.min(window.innerHeight - tipH - 10, ev.clientY - 12));
+              paxHoverTip.style.left = `${left}px`;
+              paxHoverTip.style.top = `${top}px`;
+            }
+            return;
+          }
+        }
+        clearHoveredPax();
+      });
+
+      renderer.domElement.addEventListener("pointerleave", () => {
+        isPointerDown = false;
+        clearHoveredPax();
+      });
+
+      renderer.domElement.addEventListener("pointerup", (ev) => {
+        isPointerDown = false;
+        if (!downXY) return;
+        const dragDist = Math.hypot(ev.clientX - downXY[0], ev.clientY - downXY[1]);
+        downXY = null;
+        if (dragDist > 5) return;
+        const rect = renderer.domElement.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+        pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(pointer, activeCam);
+
+        const activePickMeshes = carPickMeshes.slice();
+        for (let i = 0; i < paxPickMeshes.length; i++) {
+          if (paxPickMeshes[i].count > 0) activePickMeshes.push(paxPickMeshes[i]);
+        }
+        refreshPickBounds(activePickMeshes);
+        const hits = raycaster.intersectObjects(activePickMeshes, false);
+        if (hits.length > 0 && hits[0].instanceId != null) {
+          const hitObj = hits[0].object;
+          const hitCarRun = carPickMeshes.indexOf(hitObj);
+          if (hitCarRun >= 0) {
+            selectCar(hitCarRun, hits[0].instanceId, false);
+            return;
+          }
+          const hitPaxRun = meshToPaxRun.get(hitObj);
+          if (hitPaxRun != null) {
+            const ref = buildings[hitPaxRun].getPaxRef(hits[0].instanceId);
+            if (ref && ref.passenger) {
+              selectCar(hitPaxRun, ref.passenger.elevatorId, false);
+            }
           }
         }
       });
     }
 
     // ---- Topbar Mode Controls & 3-Mode View Switcher ----
+    const btnDestMode = document.getElementById("btn-dest-mode");
     const btnMorph = document.getElementById("btn-morph");
     const btnToggleOrtho = document.getElementById("btn-toggle-ortho");
     const btnCutaway = document.getElementById("btn-cutaway");
@@ -2084,6 +2524,13 @@
       : { "3d": "3D Replay", split: "Split View", dashboard: "2D Dashboard" };
 
     function syncViewToggleUI() {
+      if (btnDestMode) {
+        btnDestMode.textContent = DEST_MODE_LABELS[state.destMode] || "Dest: Auto";
+        btnDestMode.classList.toggle(
+          "active",
+          state.destMode === "all" || state.destMode === "focus"
+        );
+      }
       if (btnToggleOrtho) {
         btnToggleOrtho.textContent = state.isOrtho ? "View: Flat Ortho" : "View: 3D Persp";
         btnToggleOrtho.classList.toggle("active", state.isOrtho);
@@ -2104,10 +2551,24 @@
         const active = btn.dataset.viewMode === state.viewMode;
         btn.classList.toggle("active", active);
         btn.setAttribute("aria-selected", active ? "true" : "false");
+        if (!renderer && btn.dataset.viewMode !== "dashboard") {
+          btn.disabled = true;
+          btn.title = "WebGL unavailable";
+        }
       }
       if (brandModeTag) {
         brandModeTag.textContent = MODE_TAG_LABELS[state.viewMode] || MODE_TAG_LABELS.split;
       }
+    }
+
+    function cycleDestMode() {
+      const idx = DEST_MODES.indexOf(state.destMode);
+      state.destMode = DEST_MODES[(idx + 1) % DEST_MODES.length];
+      syncViewToggleUI();
+    }
+
+    if (btnDestMode) {
+      btnDestMode.addEventListener("click", cycleDestMode);
     }
 
     if (!canMorph && btnMorph) {
@@ -2420,10 +2881,13 @@
     }
 
     if (floorHeatCanvas) {
-      floorHeatCanvas.addEventListener("mousemove", (ev) => {
+      const floorFromClientY = (clientY) => {
         const rect = floorHeatCanvas.getBoundingClientRect();
-        const frac = 1 - (ev.clientY - rect.top) / Math.max(1, rect.height);
-        hoveredFloor = Math.max(1, Math.min(maxFloors, Math.floor(frac * maxFloors) + 1));
+        const frac = 1 - (clientY - rect.top) / Math.max(1, rect.height);
+        return Math.max(1, Math.min(maxFloors, Math.floor(frac * maxFloors) + 1));
+      };
+      floorHeatCanvas.addEventListener("mousemove", (ev) => {
+        hoveredFloor = floorFromClientY(ev.clientY);
         if (floorHoverTip) {
           if (isComparison) {
             const cA = hoveredFloor <= runs[0].numFloors ? buildings[0].floorWaitCount[hoveredFloor - 1] : 0;
@@ -2442,10 +2906,10 @@
         if (floorHoverTip) floorHoverTip.textContent = "Click\nfloor";
         drawFloorRail();
       });
-      floorHeatCanvas.addEventListener("click", () => {
-        if (hoveredFloor >= 1) {
-          frameCamera(state.isOrtho ? "front" : "iso", state.isolatedBank, hoveredFloor);
-        }
+      floorHeatCanvas.addEventListener("click", (ev) => {
+        const clickedFloor = floorFromClientY(ev.clientY);
+        hoveredFloor = clickedFloor;
+        frameCamera(state.isOrtho ? "front" : "iso", state.isolatedBank, clickedFloor);
       });
     }
 
@@ -2569,7 +3033,7 @@
           updateAnalyticsNow(true);
         },
         onSelectBank: (bankId) => {
-          selectBank(bankId, state.viewMode !== "dashboard");
+          selectBank(bankId, true);
         },
         onSelectCar: (eid) => {
           selectCar(0, eid, false);
@@ -2623,6 +3087,7 @@
 
     function setViewMode(mode) {
       if (mode !== "3d" && mode !== "split" && mode !== "dashboard") return;
+      if (!renderer && mode !== "dashboard") return;
       const prevMode = state.viewMode;
       state.viewMode = mode;
       if (appEl) {
@@ -2630,6 +3095,9 @@
         if (mode !== "split") {
           appEl.classList.remove("sidebar-open");
         }
+      }
+      if (mode === "dashboard") {
+        clearHoveredPax();
       }
       syncViewToggleUI();
 
@@ -2652,7 +3120,21 @@
         }
       } else {
         const cameFromOtherWidth = prevMode !== mode;
+        const hadPendingReframe = state.pendingCameraReframe;
+        const savedFloorFocus = state.pendingFloorFocus;
         handleViewportResize(cameFromOtherWidth);
+        if (hadPendingReframe && renderer) {
+          state.pendingCameraReframe = false;
+          state.pendingFloorFocus = null;
+          frameCamera(
+            state.isOrtho ? "front" : "iso",
+            state.isolatedBank,
+            savedFloorFocus,
+            true,
+            null,
+            state.focusedRun
+          );
+        }
         if (renderer) {
           state.lastUiTick = -1;
           updateSceneAtTick(state.currentTick, performance.now());
@@ -2662,6 +3144,16 @@
         requestAnimationFrame(() => {
           if (state.viewMode === mode) {
             handleViewportResize(cameFromOtherWidth);
+            if (hadPendingReframe && renderer) {
+              frameCamera(
+                state.isOrtho ? "front" : "iso",
+                state.isolatedBank,
+                savedFloorFocus,
+                true,
+                null,
+                state.focusedRun
+              );
+            }
           }
         });
       }
@@ -2696,6 +3188,12 @@
         ev.preventDefault();
         setViewMode("dashboard");
       } else if (ev.code === "Space") {
+        if (
+          ev.target instanceof Element &&
+          ev.target.closest("button, [role='button'], [role='tab'], a, summary")
+        ) {
+          return;
+        }
         ev.preventDefault();
         btnPlay.click();
       } else if (ev.code === "ArrowLeft") {
@@ -2712,6 +3210,8 @@
         state.playing = false;
         syncPlayButton();
         setTick(maxTick);
+      } else if ((ev.key === "d" || ev.key === "D") && state.viewMode !== "dashboard") {
+        cycleDestMode();
       } else if (
         (ev.key === "m" || ev.key === "M") &&
         canMorph &&
@@ -2800,21 +3300,44 @@
           cutawayMode: isComparison ? false : state.cutawayMode,
           selectedCar: isSelRun ? state.selectedCar : -1,
           followCar: isSelRun && state.followCar,
+          destMode: state.destMode,
+          hoveredPax: state.hoveredPax && state.hoveredPax.runIdx === rIdx ? state.hoveredPax : null,
           controls,
           followVec,
           tickChanged,
-          onSelectedCarText: (e, bankId, f0, load, dCode) => {
+          onSelectedCarText: (e, bankId, f0, load, dCode, nextStop, clampedU) => {
             if (!selCarText) return;
             const prefix = isComparison ? (rIdx === 0 ? "A · " : "B · ") : "";
             const bankTag = run.numBanks > 1 ? ` (${run.banks[bankId].short})` : "";
-            selCarText.textContent = `${prefix}E${e}${bankTag} · F${Math.round(f0)} · ${load}/${run.capacity} · ${DOOR_SHORT[dCode]}`;
+            const curF = Math.round(f0);
+            const floorStr = nextStop > 0 && nextStop !== curF ? `F${curF} → F${nextStop}` : `F${curF}`;
+            selCarText.textContent = `${prefix}E${e}${bankTag} · ${floorStr} · ${load}/${run.capacity} · ${DOOR_SHORT[dCode]}`;
+            if (selCarStops) {
+              const destInfo = EA.getCarDestinationsAtTick(run, e, clampedU);
+              const stopParts = [];
+              if (destInfo.onboardDests.length > 0) {
+                stopParts.push(`Drop: ${EA.formatFloorList(destInfo.onboardDests, 6)}`);
+              }
+              if (destInfo.pickupFloors.length > 0) {
+                stopParts.push(`Pick: ${EA.formatFloorList(destInfo.pickupFloors, 4)}`);
+              }
+              if (stopParts.length > 0) {
+                selCarStops.textContent = stopParts.join(" · ");
+                selCarStops.classList.remove("collapsed");
+              } else {
+                selCarStops.textContent = "";
+                selCarStops.classList.add("collapsed");
+              }
+            }
           },
           onCarTickUi: isComparison
             ? null
-            : (e, f0, load, dCode) => {
+            : (e, f0, load, dCode, nextStop) => {
+                const curF = Math.round(f0);
+                const floorShort = nextStop > 0 && nextStop !== curF ? `F${curF}→${nextStop}` : `F${curF}`;
                 if (rosterCells[e]) {
                   const cell = rosterCells[e];
-                  cell.floorSpan.textContent = `F${Math.round(f0)}`;
+                  cell.floorSpan.textContent = floorShort;
                   cell.loadSpan.textContent = `${load}/${run.capacity}`;
                   cell.stateSpan.textContent = DOOR_NAMES[dCode];
                   cell.stateSpan.className = `car-state state-${DOOR_NAMES[dCode]}`;
@@ -2822,7 +3345,7 @@
                 if (carChipEls[e]) {
                   carChipEls[e].cdot.style.background =
                     "#" + DOOR_HEX[dCode].toString(16).padStart(6, "0");
-                  carChipEls[e].cinfo.textContent = `F${Math.round(f0)} ${load}/${run.capacity}`;
+                  carChipEls[e].cinfo.textContent = `${floorShort} ${load}/${run.capacity}`;
                 }
               },
         });

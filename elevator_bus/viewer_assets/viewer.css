@@ -198,9 +198,14 @@ body {
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 
-.view-tab:hover {
+.view-tab:hover:not(:disabled) {
   color: var(--text-primary);
   background: rgba(51, 65, 85, 0.55);
+}
+
+.view-tab:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
 }
 
 .view-tab.active {
@@ -308,6 +313,22 @@ body {
 
 #selected-car-pill.visible {
   display: flex;
+}
+
+.sel-car-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sel-car-stops {
+  font-size: 10px;
+  color: #7dd3fc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 340px;
 }
 
 #stage-hint {
@@ -641,15 +662,15 @@ body {
 
 .car-row {
   display: grid;
-  grid-template-columns: 10px 32px 34px 42px 1fr;
+  grid-template-columns: 10px 30px 56px 38px 1fr;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   padding: 4px 6px;
   border-radius: 6px;
   background: rgba(9, 14, 24, 0.72);
   border: 1px solid transparent;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 10.5px;
   cursor: pointer;
 }
 
@@ -1280,8 +1301,9 @@ body {
 .st-ride { background: rgba(56, 189, 248, 0.22); color: #7dd3fc; }
 .st-done { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
 
-/* 2D Matrix Hover Tooltip */
-#analytics-hover-tip {
+/* 2D Matrix & 3D Passenger Hover Tooltips */
+#analytics-hover-tip,
+#pax-hover-tip {
   position: fixed;
   pointer-events: none;
   z-index: 60;
@@ -1296,6 +1318,10 @@ body {
   color: #f8fafc;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
   white-space: pre;
+}
+
+#pax-hover-tip {
+  border-color: rgba(45, 212, 191, 0.68);
 }
 
 @media (max-width: 1080px) {
@@ -1801,5 +1827,62 @@ body {
   #app[data-view-mode="dashboard"] #panel-cmp-table {
     grid-column: 1 / 3;
     grid-row: 3;
+  }
+}
+
+/* Narrow-screen Split layout: stack 3D stage above analytics so neither collapses */
+@media (max-width: 860px) {
+  #app[data-view-mode="split"],
+  #app[data-viewer-mode="comparison"][data-view-mode="split"] {
+    grid-template-columns: 44px minmax(0, 1fr);
+    grid-template-rows: auto minmax(220px, 44%) minmax(0, 1fr) auto;
+  }
+
+  #app[data-view-mode="split"] #floor-rail {
+    grid-column: 1;
+    grid-row: 2;
+    width: 44px;
+    padding: 6px 3px;
+  }
+
+  #app[data-view-mode="split"] #stage {
+    grid-column: 2;
+    grid-row: 2;
+    min-height: 220px;
+    min-width: 0;
+  }
+
+  #app[data-view-mode="split"] #analytics-workspace {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    width: 100%;
+    min-width: 0;
+    border-left: none;
+    border-top: 1px solid var(--panel-border);
+  }
+
+  #app[data-view-mode="split"] #hud-playback {
+    grid-column: 1 / -1;
+    grid-row: 4;
+  }
+
+  #app[data-view-mode="split"].sidebar-open #hud-sidebar {
+    grid-column: 1 / -1;
+    grid-row: 2 / 4;
+    width: min(296px, 90vw);
+  }
+
+  #app[data-view-mode="split"] #kpi-strip,
+  #app[data-view-mode="split"] #cmp-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  #app[data-view-mode="split"] #panel-bottom-mid,
+  #app[data-view-mode="split"] #panel-cmp-bottom-mid {
+    grid-template-columns: 1fr;
+  }
+
+  #app[data-view-mode="split"] .sel-car-stops {
+    max-width: 210px;
   }
 }

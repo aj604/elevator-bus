@@ -177,6 +177,174 @@ window.ElevatorAnalytics = (() => {
     return { phaseStart, phaseLen, zeroDwellFlash };
   }
 
+  function buildNextStopTable(floorArr, doorArr, dirArr, numTicks, numElevators, phaseRuns, events) {
+    const nextStopFloor = new Int16Array(numTicks * numElevators);
+    if (numTicks === 0 || numElevators === 0) return nextStopFloor;
+
+    const eventStop = new Uint8Array(numTicks * numElevators);
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      if (
+        (ev.event_type === "boarded" || ev.event_type === "alighted") &&
+        ev.elevator_id != null &&
+        ev.elevator_id >= 0 &&
+        ev.elevator_id < numElevators &&
+        ev.tick >= 0 &&
+        ev.tick < numTicks
+      ) {
+        eventStop[ev.tick * numElevators + ev.elevator_id] = 1;
+      }
+    }
+
+    const isDoorState = (dc) =>
+      dc === DOOR_CODES.OPENING ||
+      dc === DOOR_CODES.ALIGHTING ||
+      dc === DOOR_CODES.BOARDING ||
+      dc === DOOR_CODES.CLOSING;
+
+    const maxTick = numTicks - 1;
+    for (let e = 0; e < numElevators; e++) {
+      let upcomingStop = 0;
+      for (let t = maxTick; t >= 0; t--) {
+        const idx = t * numElevators + e;
+        const dc = doorArr[idx];
+        const fl = Math.round(floorArr[idx]);
+        const dir = dirArr[idx];
+        const hasEventOrFlash = eventStop[idx] === 1 || phaseRuns.zeroDwellFlash[e][t] === 1;
+
+        if (dc === DOOR_CODES.IDLE) {
+          nextStopFloor[idx] = 0;
+          if (hasEventOrFlash) {
+            upcomingStop = fl;
+          } else if (t > 0) {
+            const prevDc = doorArr[(t - 1) * numElevators + e];
+            if (prevDc === DOOR_CODES.REPOSITIONING || prevDc === DOOR_CODES.MOVING) {
+              upcomingStop = fl;
+            } else {
+              upcomingStop = 0;
+            }
+          } else {
+            upcomingStop = 0;
+          }
+        } else if (dc === DOOR_CODES.REPOSITIONING) {
+          if (
+            upcomingStop === 0 ||
+            (dir !== 0 && upcomingStop !== fl && Math.sign(upcomingStop - fl) !== dir)
+          ) {
+            upcomingStop = fl;
+          }
+          nextStopFloor[idx] = upcomingStop;
+          if (hasEventOrFlash) {
+            upcomingStop = fl;
+          }
+        } else if (dc === DOOR_CODES.MOVING) {
+          if (hasEventOrFlash) {
+            nextStopFloor[idx] = upcomingStop;
+            upcomingStop = fl;
+          } else {
+            if (
+              upcomingStop === 0 ||
+              (dir !== 0 && upcomingStop !== fl && Math.sign(upcomingStop - fl) !== dir)
+            ) {
+              upcomingStop = fl;
+            }
+            nextStopFloor[idx] = upcomingStop;
+          }
+        } else if (isDoorState(dc)) {
+          nextStopFloor[idx] = upcomingStop;
+          if (t > 0) {
+            const prevDc = doorArr[(t - 1) * numElevators + e];
+            const prevFl = Math.round(floorArr[(t - 1) * numElevators + e]);
+            if (!isDoorState(prevDc) || prevFl !== fl) {
+              upcomingStop = fl;
+            }
+          }
+        }
+      }
+    }
+    return nextStopFloor;
+  }
+
+  function formatFloorList(floors, maxItems = 5) {
+    if (!floors || floors.length === 0) return "";
+    const slice = floors.slice(0, maxItems).map((f) => `F${f}`);
+    return floors.length > maxItems ? `${slice.join(", ")} +${floors.length - maxItems}` : slice.join(", ");
+  }
+
+  function getCarDestinationsAtTick(run, elevatorId, u) {
+    const empty = {
+      nextStop: 0,
+      onboardDests: [],
+      pickupFloors: [],
+      onboardCount: 0,
+      waitingCount: 0,
+    };
+    if (!run || elevatorId < 0 || elevatorId >= run.numElevators) return empty;
+    const clampedU = Math.max(0, Math.min(run.maxTick, Number.isFinite(u) ? u : 0));
+    const t0 = Math.min(run.maxTick, Math.floor(clampedU));
+    const nextStop = run.nextStopFloor
+      ? run.nextStopFloor[t0 * run.numElevators + elevatorId] || 0
+      : 0;
+
+    const list =
+      run.passengersByCar && run.passengersByCar[elevatorId]
+        ? run.passengersByCar[elevatorId]
+        : run.passengers;
+    const onboardSet = new Set();
+    const pickupSet = new Set();
+    let onboardCount = 0;
+    let waitingCount = 0;
+
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      if (p.reqTick > clampedU) break;
+      if (p.elevatorId !== elevatorId) continue;
+      if (p.alightTick !== null && clampedU >= p.alightTick) continue;
+      if (p.boardTick !== null && clampedU >= p.boardTick) {
+        onboardCount++;
+        onboardSet.add(p.dest);
+      } else {
+        waitingCount++;
+        pickupSet.add(p.source);
+      }
+    }
+
+    const onboardDests = Array.from(onboardSet).sort((a, b) => a - b);
+    const pickupFloors = Array.from(pickupSet).sort((a, b) => a - b);
+    return { nextStop, onboardDests, pickupFloors, onboardCount, waitingCount };
+  }
+
+  function getFloorQueueDestinations(run, floor, u, activeBank = -1) {
+    if (!run || floor < 1 || floor > run.numFloors) {
+      return { count: 0, destCounts: [], destSummary: "—" };
+    }
+    const clampedU = Math.max(0, Math.min(run.maxTick, Number.isFinite(u) ? u : 0));
+    const list =
+      run.passengersByFloor && run.passengersByFloor[floor - 1]
+        ? run.passengersByFloor[floor - 1]
+        : run.passengers;
+    const counts = new Map();
+    let count = 0;
+
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      if (p.reqTick > clampedU) break;
+      if (p.source !== floor) continue;
+      if (activeBank >= 0 && p.bankId !== activeBank) continue;
+      if (p.boardTick !== null && clampedU >= p.boardTick) continue;
+      count++;
+      counts.set(p.dest, (counts.get(p.dest) || 0) + 1);
+    }
+
+    const destCounts = Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+    if (destCounts.length === 0) {
+      return { count: 0, destCounts: [], destSummary: "—" };
+    }
+    const top = destCounts.slice(0, 4).map(([fl, n]) => (n > 1 ? `F${fl} (${n})` : `F${fl}`));
+    const extra = destCounts.length > 4 ? ` +${destCounts.length - 4}` : "";
+    return { count, destCounts, destSummary: `${top.join(", ")}${extra}` };
+  }
+
   /**
    * Precompute a self-contained RunData structure purely from an EventLog + BuildingLayout.
    * Designed so Stage 2 (comparison mode) can instantiate two independent RunData objects.
@@ -368,6 +536,27 @@ window.ElevatorAnalytics = (() => {
     const servedSets = (config.served_floors || []).map((arr) => new Set(arr));
     const isExpressCar = servedSets.map((s) => s.size < numFloors);
     const phaseRuns = buildDoorPhaseRuns(doorArr, numTicks, numElevators, events);
+    const nextStopFloor = buildNextStopTable(
+      floorArr,
+      doorArr,
+      dirArr,
+      numTicks,
+      numElevators,
+      phaseRuns,
+      events
+    );
+
+    const passengersByCar = Array.from({ length: numElevators }, () => []);
+    const passengersByFloor = Array.from({ length: numFloors }, () => []);
+    for (let i = 0; i < passengers.length; i++) {
+      const p = passengers[i];
+      if (p.elevatorId >= 0 && p.elevatorId < numElevators) {
+        passengersByCar[p.elevatorId].push(p);
+      }
+      if (p.source >= 1 && p.source <= numFloors) {
+        passengersByFloor[p.source - 1].push(p);
+      }
+    }
 
     const run = {
       eventLog,
@@ -389,6 +578,7 @@ window.ElevatorAnalytics = (() => {
       loadArr,
       doorArr,
       dirArr,
+      nextStopFloor,
       activeCarsPerTick,
       activeCarsByBankPerTick,
       loadSumPerTick,
@@ -402,6 +592,8 @@ window.ElevatorAnalytics = (() => {
       maxHistWait: Math.max(10, maxFinalWait),
       maxHistTotal: Math.max(15, maxFinalTotal),
       passengers,
+      passengersByCar,
+      passengersByFloor,
       missedEvents,
       servedSets,
       isExpressCar,
@@ -692,51 +884,67 @@ window.ElevatorAnalytics = (() => {
       ctx.fillText(`t${tk}`, x, h - 4);
     }
 
-    // Select cars to draw (balanced across banks on large fleets; full bank when isolated)
+    // Active bank filter takes precedence over a selected car in a different bank
+    const effectiveSelectedCar =
+      selectedCar >= 0 &&
+      selectedCar < run.numElevators &&
+      (activeBank < 0 ||
+        (run.shafts[selectedCar] && run.shafts[selectedCar].bank_id === activeBank))
+        ? selectedCar
+        : -1;
+
+    // Select cars to draw: NEVER drop cars in unfiltered view; decimate time axis instead
     let cars;
-    if (selectedCar >= 0 && selectedCar < run.numElevators) {
-      const bId = run.shafts[selectedCar].bank_id;
-      cars = run.banks[bId].elevator_ids.slice();
-    } else if (activeBank >= 0 && run.banks[activeBank]) {
+    if (activeBank >= 0 && run.banks[activeBank]) {
       cars = run.banks[activeBank].elevator_ids.slice();
-    } else if (run.numElevators <= 20) {
-      cars = Array.from({ length: run.numElevators }, (_, i) => i);
+    } else if (effectiveSelectedCar >= 0 && run.shafts[effectiveSelectedCar]) {
+      const bId = run.shafts[effectiveSelectedCar].bank_id;
+      cars = run.banks[bId].elevator_ids.slice();
     } else {
-      const targetLines = 20;
-      const perBank = Math.max(1, Math.floor(targetLines / run.numBanks));
-      cars = [];
-      for (let b = 0; b < run.numBanks; b++) {
-        const eids = run.banks[b].elevator_ids;
-        const stride = Math.max(1, Math.ceil(eids.length / perBank));
-        for (let i = 0; i < eids.length; i += stride) {
-          cars.push(eids[i]);
-        }
-      }
+      cars = Array.from({ length: run.numElevators }, (_, i) => i);
     }
 
     // Draw selected car last so it always sits cleanly on top
-    if (selectedCar >= 0) {
-      cars.sort((a, b) => (a === selectedCar ? 1 : b === selectedCar ? -1 : a - b));
+    if (effectiveSelectedCar >= 0) {
+      cars.sort((a, b) => (a === effectiveSelectedCar ? 1 : b === effectiveSelectedCar ? -1 : a - b));
     }
 
     const usePerCarColors = run.numBanks === 1 && run.numElevators <= 12;
     const t0 = Math.min(run.maxTick, Math.floor(clampedU));
     const t1 = Math.min(run.maxTick, t0 + 1);
     const alpha = clampedU - t0;
-    const tStep = t0 > 900 ? Math.max(2, Math.floor(t0 / 450)) : cars.length > 14 && t0 > 300 ? 2 : 1;
+    const tStep = Math.max(1, Math.floor(Math.max(t0, maxTickAxis) / 280));
+    const largeFleet = cars.length > 16;
+    const veryLargeFleet = cars.length > 24;
 
     for (let i = 0; i < cars.length; i++) {
       const e = cars[i];
       const bId = run.shafts[e].bank_id;
-      const isSel = e === selectedCar;
+      const isSel = e === effectiveSelectedCar;
       const baseColor = usePerCarColors
         ? ELEVATOR_PALETTE[e % ELEVATOR_PALETTE.length]
         : run.banks[bId].color;
 
       ctx.strokeStyle = isSel ? "#ffffff" : baseColor;
-      ctx.lineWidth = isSel ? 2.4 : activeBank >= 0 || usePerCarColors ? 1.45 : 1.15;
+      ctx.lineWidth = isSel
+        ? 2.4
+        : activeBank >= 0 || usePerCarColors
+        ? 1.45
+        : veryLargeFleet
+        ? 0.9
+        : 1.15;
       ctx.globalAlpha =
-        selectedCar >= 0 ? (isSel ? 1.0 : 0.22) : activeBank >= 0 || usePerCarColors ? 0.85 : 0.65;
+        effectiveSelectedCar >= 0
+          ? isSel
+            ? 1.0
+            : largeFleet
+            ? 0.16
+            : 0.22
+          : activeBank >= 0 || usePerCarColors
+          ? 0.85
+          : largeFleet
+          ? 0.42
+          : 0.68;
 
       const fEnd = run.floorArr[t0 * run.numElevators + e] +
         (run.floorArr[t1 * run.numElevators + e] - run.floorArr[t0 * run.numElevators + e]) * alpha;
@@ -1052,10 +1260,17 @@ window.ElevatorAnalytics = (() => {
 
   function drawShaftMatrix(canvas, run, u, snapshot, opts = {}) {
     const p = prepCanvas(canvas);
-    if (!p) return { carBoxes: [], bankHeaders: [] };
+    if (!p) return { carBoxes: [], bankHeaders: [], queueBars: [] };
     const { ctx, w, h } = p;
     const activeBank = opts.activeBank != null ? opts.activeBank : -1;
-    const selectedCar = opts.selectedCar != null ? opts.selectedCar : -1;
+    const rawSelectedCar = opts.selectedCar != null ? opts.selectedCar : -1;
+    const selectedCar =
+      rawSelectedCar >= 0 &&
+      rawSelectedCar < run.numElevators &&
+      (activeBank < 0 ||
+        (run.shafts[rawSelectedCar] && run.shafts[rawSelectedCar].bank_id === activeBank))
+        ? rawSelectedCar
+        : -1;
     const clampedU = Math.max(0, Math.min(run.maxTick, u));
     const t0 = Math.min(run.maxTick, Math.floor(clampedU));
     const t1 = Math.min(run.maxTick, t0 + 1);
@@ -1077,6 +1292,7 @@ window.ElevatorAnalytics = (() => {
     const colW = usableW / Math.max(1, totalVisCars);
 
     // Floor grid, lobby highlight, and right-margin floor queue heatbars
+    const queueBars = [];
     const labelStep = run.numFloors <= 15 ? 1 : run.numFloors <= 50 ? 5 : 10;
     for (let f = 1; f <= run.numFloors; f++) {
       const y = padT + plotH - f * floorStep;
@@ -1096,8 +1312,18 @@ window.ElevatorAnalytics = (() => {
       const q = snapshot.floorQueue[f - 1];
       if (q > 0) {
         const barW = Math.min(padR - 10, 3 + q * 2.6);
-        ctx.fillStyle = urgencyHex(snapshot.floorMaxWait[f - 1] / run.waitUrgencyScale);
+        const mw = snapshot.floorMaxWait[f - 1];
+        ctx.fillStyle = urgencyHex(mw / run.waitUrgencyScale);
         ctx.fillRect(padL + plotW + 5, y + 0.5, barW, Math.max(2, floorStep - 1));
+        queueBars.push({
+          x: padL + plotW + 2,
+          y: y - 1,
+          w: padR - 4,
+          h: Math.max(5, floorStep + 2),
+          floor: f,
+          count: q,
+          maxWait: mw,
+        });
       }
     }
 
@@ -1185,8 +1411,32 @@ window.ElevatorAnalytics = (() => {
           ctx.strokeRect(cx - carW * 0.5, cy, carW, carH);
         }
 
-        // Selected car white highlight frame
+        // Selected car white highlight frame + target stop ticks along its shaft column
         if (e === selectedCar) {
+          const destInfo = getCarDestinationsAtTick(run, e, clampedU);
+          if (destInfo.nextStop > 0 && destInfo.nextStop !== Math.round(f0)) {
+            const targetY = padT + plotH - (destInfo.nextStop - 0.5) * floorStep;
+            ctx.save();
+            ctx.setLineDash([3, 2]);
+            ctx.strokeStyle = "rgba(56, 189, 248, 0.78)";
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.moveTo(cx, cy + carH * 0.5);
+            ctx.lineTo(cx, targetY);
+            ctx.stroke();
+            ctx.restore();
+          }
+          const tickW = Math.max(4, Math.min(carW + 2, colW - 1));
+          for (let k = 0; k < destInfo.pickupFloors.length; k++) {
+            const ty = padT + plotH - (destInfo.pickupFloors[k] - 0.5) * floorStep;
+            ctx.fillStyle = "#f59e0b";
+            ctx.fillRect(cx - tickW * 0.5, ty - 1.5, tickW, 3);
+          }
+          for (let k = 0; k < destInfo.onboardDests.length; k++) {
+            const ty = padT + plotH - (destInfo.onboardDests[k] - 0.5) * floorStep;
+            ctx.fillStyle = "#34d399";
+            ctx.fillRect(cx - tickW * 0.5, ty - 1.5, tickW, 3);
+          }
           ctx.strokeStyle = "#ffffff";
           ctx.lineWidth = 2;
           ctx.strokeRect(cx - carW * 0.5 - 1.5, cy - 1.5, carW + 3, carH + 3);
@@ -1223,7 +1473,7 @@ window.ElevatorAnalytics = (() => {
     }
 
     ctx.restore();
-    return { carBoxes, bankHeaders };
+    return { carBoxes, bankHeaders, queueBars };
   }
 
   // ---- Single-Run UI Controller ----
@@ -1270,7 +1520,7 @@ window.ElevatorAnalytics = (() => {
       lastHistMetric: "",
       lastViewMode: "",
       latestSnapshot: null,
-      matrixHit: { carBoxes: [], bankHeaders: [] },
+      matrixHit: { carBoxes: [], bankHeaders: [], queueBars: [] },
       tsPlot: { plotLeft: 30, plotWidth: 100 },
       trendPlot: { plotLeft: 24, plotWidth: 100 },
     };
@@ -1337,6 +1587,18 @@ window.ElevatorAnalytics = (() => {
 
     // 2D Shaft Matrix hover tooltip & click interaction
     if (matrixCanvas) {
+      const placeTip = (ev, text) => {
+        if (!hoverTip) return;
+        hoverTip.style.display = "block";
+        hoverTip.textContent = text;
+        const tipW = hoverTip.offsetWidth || 180;
+        const tipH = hoverTip.offsetHeight || 40;
+        const left = Math.min(window.innerWidth - tipW - 10, ev.clientX + 12);
+        const top = Math.max(8, Math.min(window.innerHeight - tipH - 10, ev.clientY - 10));
+        hoverTip.style.left = `${left}px`;
+        hoverTip.style.top = `${top}px`;
+      };
+
       matrixCanvas.addEventListener("mousemove", (ev) => {
         const rect = matrixCanvas.getBoundingClientRect();
         const mx = ev.clientX - rect.left;
@@ -1345,18 +1607,42 @@ window.ElevatorAnalytics = (() => {
         for (let i = 0; i < boxes.length; i++) {
           const box = boxes[i];
           if (mx >= box.x && mx <= box.x + box.w && my >= box.y && my <= box.y + box.h) {
-            if (hoverTip) {
-              hoverTip.style.display = "block";
-              hoverTip.textContent =
-                `E${box.e} (${box.bank.short} · ${box.bank.band_label})\n` +
-                `Floor F${box.fl} · Load ${box.load}/${run.capacity} · ${DOOR_SHORT[box.dc]}`;
-              const tipW = hoverTip.offsetWidth || 180;
-              const tipH = hoverTip.offsetHeight || 40;
-              const left = Math.min(window.innerWidth - tipW - 10, ev.clientX + 12);
-              const top = Math.max(8, Math.min(window.innerHeight - tipH - 10, ev.clientY - 10));
-              hoverTip.style.left = `${left}px`;
-              hoverTip.style.top = `${top}px`;
+            const destInfo = getCarDestinationsAtTick(run, box.e, ui.lastTick);
+            const nextStr =
+              destInfo.nextStop > 0 && destInfo.nextStop !== box.fl
+                ? ` → F${destInfo.nextStop}`
+                : "";
+            const parts = [];
+            if (destInfo.onboardDests.length > 0) {
+              parts.push(`Drops: ${formatFloorList(destInfo.onboardDests, 5)}`);
             }
+            if (destInfo.pickupFloors.length > 0) {
+              parts.push(`Pick: ${formatFloorList(destInfo.pickupFloors, 4)}`);
+            }
+            const extraLine = parts.length > 0 ? `\n${parts.join(" · ")}` : "";
+            placeTip(
+              ev,
+              `E${box.e} (${box.bank.short} · ${box.bank.band_label})\n` +
+                `Floor F${box.fl}${nextStr} · Load ${box.load}/${run.capacity} · ${DOOR_SHORT[box.dc]}${extraLine}`
+            );
+            return;
+          }
+        }
+        const qBars = ui.matrixHit.queueBars || [];
+        for (let i = 0; i < qBars.length; i++) {
+          const qb = qBars[i];
+          if (mx >= qb.x && mx <= qb.x + qb.w && my >= qb.y && my <= qb.y + qb.h) {
+            const qInfo = getFloorQueueDestinations(
+              run,
+              qb.floor,
+              ui.lastTick,
+              ui.lastActiveBank >= 0 ? ui.lastActiveBank : -1
+            );
+            placeTip(
+              ev,
+              `F${qb.floor} · ${qInfo.count} waiting (max ${Math.round(qb.maxWait)}t)\n` +
+                `Dest: ${qInfo.destSummary}`
+            );
             return;
           }
         }
@@ -1569,19 +1855,26 @@ window.ElevatorAnalytics = (() => {
       }
 
       // Smooth per-frame 2D visuals (playheads & 2D matrix car interpolation)
+      const effectiveSelectedCar =
+        selectedCar >= 0 &&
+        selectedCar < run.numElevators &&
+        (activeBank < 0 ||
+          (run.shafts[selectedCar] && run.shafts[selectedCar].bank_id === activeBank))
+          ? selectedCar
+          : -1;
       const tsMeta = drawTimeSpace(tsCanvas, run, u, { activeBank, selectedCar });
       if (tsMeta) {
         ui.tsPlot = tsMeta;
         if (tsSubEl && needsHeavyUpdate) {
-          if (selectedCar >= 0 && run.shafts[selectedCar]) {
-            const bShort = run.banks[run.shafts[selectedCar].bank_id].short;
-            tsSubEl.textContent = `E${selectedCar} (${bShort}) · drag to scrub`;
+          if (effectiveSelectedCar >= 0 && run.shafts[effectiveSelectedCar]) {
+            const bShort = run.banks[run.shafts[effectiveSelectedCar].bank_id].short;
+            tsSubEl.textContent = `E${effectiveSelectedCar} (${bShort}) · drag to scrub`;
           } else if (activeBank >= 0 && run.banks[activeBank]) {
             tsSubEl.textContent = `${run.banks[activeBank].short} (${tsMeta.carsDrawn} cars) · drag to scrub`;
-          } else if (tsMeta.carsDrawn < tsMeta.totalCars) {
-            tsSubEl.textContent = `${tsMeta.carsDrawn}/${tsMeta.totalCars} cars (${run.numBanks} banks) · drag to scrub`;
+          } else if (run.numBanks > 1) {
+            tsSubEl.textContent = `All ${tsMeta.carsDrawn} cars (${run.numBanks} banks) · drag to scrub`;
           } else {
-            tsSubEl.textContent = `${tsMeta.carsDrawn} cars · drag to scrub`;
+            tsSubEl.textContent = `All ${tsMeta.carsDrawn} cars · drag to scrub`;
           }
         }
       }
@@ -1980,8 +2273,8 @@ window.ElevatorAnalytics = (() => {
       snapA: null,
       snapB: null,
       deltas: null,
-      matrixHitA: { carBoxes: [], bankHeaders: [] },
-      matrixHitB: { carBoxes: [], bankHeaders: [] },
+      matrixHitA: { carBoxes: [], bankHeaders: [], queueBars: [] },
+      matrixHitB: { carBoxes: [], bankHeaders: [], queueBars: [] },
       tsPlotA: { plotLeft: 30, plotWidth: 100 },
       tsPlotB: { plotLeft: 30, plotWidth: 100 },
       trendPlot: { plotLeft: 24, plotWidth: 100 },
@@ -2043,26 +2336,58 @@ window.ElevatorAnalytics = (() => {
     function attachMatrixInteractions(canvas, runIdx, run, getHit) {
       if (!canvas) return;
       const runTag = runIdx === 0 ? "A" : "B";
+      const placeTip = (ev, text) => {
+        if (!hoverTip) return;
+        hoverTip.style.display = "block";
+        hoverTip.textContent = text;
+        const tipW = hoverTip.offsetWidth || 180;
+        const tipH = hoverTip.offsetHeight || 40;
+        const left = Math.min(window.innerWidth - tipW - 10, ev.clientX + 12);
+        const top = Math.max(8, Math.min(window.innerHeight - tipH - 10, ev.clientY - 10));
+        hoverTip.style.left = `${left}px`;
+        hoverTip.style.top = `${top}px`;
+      };
       canvas.addEventListener("mousemove", (ev) => {
         const rect = canvas.getBoundingClientRect();
         const mx = ev.clientX - rect.left;
         const my = ev.clientY - rect.top;
-        const boxes = getHit().carBoxes;
+        const hit = getHit();
+        const boxes = hit.carBoxes;
+        const runU = Math.max(0, Math.min(run.maxTick, ui.lastTick));
         for (let i = 0; i < boxes.length; i++) {
           const box = boxes[i];
           if (mx >= box.x && mx <= box.x + box.w && my >= box.y && my <= box.y + box.h) {
-            if (hoverTip) {
-              hoverTip.style.display = "block";
-              hoverTip.textContent =
-                `Run ${runTag} · E${box.e} (${box.bank.short} · ${box.bank.band_label})\n` +
-                `Floor F${box.fl} · Load ${box.load}/${run.capacity} · ${DOOR_SHORT[box.dc]}`;
-              const tipW = hoverTip.offsetWidth || 180;
-              const tipH = hoverTip.offsetHeight || 40;
-              const left = Math.min(window.innerWidth - tipW - 10, ev.clientX + 12);
-              const top = Math.max(8, Math.min(window.innerHeight - tipH - 10, ev.clientY - 10));
-              hoverTip.style.left = `${left}px`;
-              hoverTip.style.top = `${top}px`;
+            const destInfo = getCarDestinationsAtTick(run, box.e, runU);
+            const nextStr =
+              destInfo.nextStop > 0 && destInfo.nextStop !== box.fl
+                ? ` → F${destInfo.nextStop}`
+                : "";
+            const parts = [];
+            if (destInfo.onboardDests.length > 0) {
+              parts.push(`Drops: ${formatFloorList(destInfo.onboardDests, 5)}`);
             }
+            if (destInfo.pickupFloors.length > 0) {
+              parts.push(`Pick: ${formatFloorList(destInfo.pickupFloors, 4)}`);
+            }
+            const extraLine = parts.length > 0 ? `\n${parts.join(" · ")}` : "";
+            placeTip(
+              ev,
+              `Run ${runTag} · E${box.e} (${box.bank.short} · ${box.bank.band_label})\n` +
+                `Floor F${box.fl}${nextStr} · Load ${box.load}/${run.capacity} · ${DOOR_SHORT[box.dc]}${extraLine}`
+            );
+            return;
+          }
+        }
+        const qBars = hit.queueBars || [];
+        for (let i = 0; i < qBars.length; i++) {
+          const qb = qBars[i];
+          if (mx >= qb.x && mx <= qb.x + qb.w && my >= qb.y && my <= qb.y + qb.h) {
+            const qInfo = getFloorQueueDestinations(run, qb.floor, runU, -1);
+            placeTip(
+              ev,
+              `Run ${runTag} · F${qb.floor} · ${qInfo.count} waiting (max ${Math.round(qb.maxWait)}t)\n` +
+                `Dest: ${qInfo.destSummary}`
+            );
             return;
           }
         }
@@ -2426,6 +2751,10 @@ window.ElevatorAnalytics = (() => {
     formatTicks,
     synthesizeBuildingLayout,
     buildDoorPhaseRuns,
+    buildNextStopTable,
+    formatFloorList,
+    getCarDestinationsAtTick,
+    getFloorQueueDestinations,
     prepareRunData,
     computeSnapshot,
     computeKpiDeltas,
