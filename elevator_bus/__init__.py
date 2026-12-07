@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from elevator_bus.engine import InvalidAssignmentError, run_simulation
@@ -100,12 +101,19 @@ def simulate(
     else:
         config = SimulationConfig(timing=TimingConfig(**timing_kwargs), **config_kwargs)
 
-    return run_simulation(
+    log = run_simulation(
         requests,
         config=config,
         dispatcher=resolve_dispatcher(dispatcher),
         idle_policy=resolve_idle_policy(idle_policy),
     )
+    if isinstance(dispatcher, str) or isinstance(idle_policy, str):
+        log = replace(
+            log,
+            dispatcher_name=dispatcher if isinstance(dispatcher, str) else log.dispatcher_name,
+            idle_policy_name=idle_policy if isinstance(idle_policy, str) else log.idle_policy_name,
+        )
+    return log
 
 
 __all__ = [

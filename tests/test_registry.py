@@ -17,8 +17,10 @@ from elevator_bus import (
     StayIdlePolicy,
     SystemSnapshot,
     UnknownStrategyError,
+    compute_summary,
     create_dispatcher,
     create_idle_policy,
+    format_summary,
     list_dispatchers,
     list_idle_policies,
     register_dispatcher,
@@ -267,3 +269,87 @@ def test_cli_rejects_unknown_strategy_names(
     err = capsys.readouterr().err
     assert "invalid choice: 'unknown_policy'" in err
     assert "Traceback" not in err
+
+
+def test_registered_alias_keys_preserved_in_event_log_summary_and_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Registered keys differing from instance.name are preserved in logs, summaries, and CLI."""
+
+    class _FixedCarDispatcher(Dispatcher):
+        def __init__(self, car_id: int) -> None:
+            self._car_id = car_id
+
+        def assign(self, request: Request, snapshot: SystemSnapshot) -> int:
+            return self._car_id
+
+    class _FixedFloorIdlePolicy(IdlePolicy):
+        def __init__(self, floor: int) -> None:
+            self._floor = floor
+
+        def choose_targets(self, snapshot: SystemSnapshot) -> dict[int, int | None]:
+            return {e.id: self._floor for e in snapshot.elevators if e.is_idle_eligible}
+
+    register_dispatcher("pick_left", lambda: _FixedCarDispatcher(0))
+    register_dispatcher("pick_right", lambda: _FixedCarDispatcher(1))
+    register_idle_policy("stage_top", lambda: _FixedFloorIdlePolicy(5))
+    try:
+        reqs = [(0, "p1", 1, 4)]
+        left_log = simulate(
+            reqs, num_floors=5, num_elevators=2, dispatcher="pick_left", idle_policy="stage_top"
+        )
+        right_log = simulate(
+            reqs, num_floors=5, num_elevators=2, dispatcher="pick_right", idle_policy="stage_top"
+        )
+        assert_log_invariants(left_log)
+        assert_log_invariants(right_log)
+
+        assert left_log.dispatcher_name == "pick_left"
+        assert right_log.dispatcher_name == "pick_right"
+        assert left_log.idle_policy_name == "stage_top"
+        assert right_log.idle_policy_name == "stage_top"
+
+        left_summary = compute_summary(left_log)
+        right_summary = compute_summary(right_log)
+        assert left_summary.dispatcher_name == "pick_left"
+        assert right_summary.dispatcher_name == "pick_right"
+        assert left_summary.idle_policy_name == "stage_top"
+        assert "Dispatcher: pick_left | Idle Policy: stage_top" in format_summary(left_summary)
+        assert "Dispatcher: pick_right | Idle Policy: stage_top" in format_summary(right_summary)
+
+        left_assigned = [
+            e.elevator_id for e in left_log.events if e.event_type is EventType.ASSIGNED
+        ]
+        right_assigned = [
+            e.elevator_id for e in right_log.events if e.event_type is EventType.ASSIGNED
+        ]
+        assert left_assigned == [0]
+        assert right_assigned == [1]
+
+        csv_path = tmp_path / "requests.csv"
+        csv_path.write_text("time,id,source,dest\n0,p1,1,4\n", encoding="utf-8")
+        rc = cli_main(
+            [
+                str(csv_path),
+                "--floors",
+                "5",
+                "--elevators",
+                "2",
+                "--dispatcher",
+                "pick_right",
+                "--idle-policy",
+                "stage_top",
+                "--output-dir",
+                str(tmp_path / "out"),
+            ]
+        )
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "Dispatcher: pick_right | Idle Policy: stage_top" in out
+    finally:
+        for name in ("pick_left", "pick_right"):
+            if name in list_dispatchers():
+                unregister_dispatcher(name)
+        if "stage_top" in list_idle_policies():
+            unregister_idle_policy("stage_top")

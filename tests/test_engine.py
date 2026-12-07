@@ -13,6 +13,7 @@ from elevator_bus import (
     Direction,
     Dispatcher,
     DoorState,
+    ElevatorSummary,
     ElevatorTickState,
     EventLog,
     EventType,
@@ -24,6 +25,7 @@ from elevator_bus import (
     RoundRobinDispatcher,
     SimulationConfig,
     StayIdlePolicy,
+    SummaryStats,
     SystemSnapshot,
     TickSnapshot,
     TimingConfig,
@@ -858,6 +860,29 @@ def test_seam2_summary_stats_from_fixed_event_log() -> None:
     assert "Rejected rows:" in rendered
     assert "invalid time -1" in rendered
     assert "source equals dest (3)" in rendered
+
+
+def test_summary_dataclasses_backward_compatible_construction() -> None:
+    pos_elev = ElevatorSummary(0, 3, 2, 0.3)
+    kw_elev = ElevatorSummary(id=0, passengers_carried=3, peak_load=2, idle_share=0.3)
+    assert pos_elev == kw_elev
+    assert pos_elev.idle_ticks == 0
+
+    pos_stats = SummaryStats("round_robin", "stay", 0, (), 10, 0, None, None, (pos_elev,))
+    kw_stats = SummaryStats(
+        dispatcher_name="round_robin",
+        idle_policy_name="stay",
+        total_passengers=0,
+        rejected=(),
+        total_ticks=10,
+        missed_pickups=0,
+        wait_time=None,
+        total_time=None,
+        elevators=(kw_elev,),
+    )
+    assert pos_stats == kw_stats
+    assert pos_stats.travel_time is None
+    assert "Travel time: n/a" in format_summary(pos_stats)
 
 
 def test_load_requests_csv_pdf_example(tmp_path: Path) -> None:

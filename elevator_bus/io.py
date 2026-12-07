@@ -71,8 +71,8 @@ class ElevatorSummary:
     id: int
     passengers_carried: int
     peak_load: int
-    idle_ticks: int
     idle_share: float
+    idle_ticks: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,9 +84,9 @@ class SummaryStats:
     total_ticks: int
     missed_pickups: int
     wait_time: DistributionStats | None
-    travel_time: DistributionStats | None
     total_time: DistributionStats | None
     elevators: tuple[ElevatorSummary, ...]
+    travel_time: DistributionStats | None = None
 
     @property
     def rejected_count(self) -> int:
