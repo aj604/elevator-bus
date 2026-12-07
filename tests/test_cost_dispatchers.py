@@ -40,6 +40,7 @@ from elevator_bus import (
     simulate,
 )
 from elevator_bus.cli import build_parser, main as cli_main
+from elevator_bus.cost_dispatchers import _SimPassenger, _next_stop_floor
 from tests.test_engine import assert_log_invariants
 
 
@@ -232,11 +233,18 @@ def test_rollout_matches_engine_closing_and_repositioning() -> None:
     )
     assert proj_depart["p2"].board_tick == 14
 
-    # REPOSITIONING preemption: idle car moving toward floor 8 is immediately redirected.
+    # REPOSITIONING preemption: idle car moving toward floor 8 is immediately redirected,
+    # both when the request is at another floor AND when it is at the car's current floor (floor 4 at t=3).
     _assert_rollout_matches_engine(
         [(3, "p1", 2, 6)],
         num_floors=10, idle_policy=_TargetFloorIdlePolicy(8), expected_door_state=DoorState.REPOSITIONING,
     )
+    proj_same_floor = _assert_rollout_matches_engine(
+        [(3, "p1", 4, 2)],
+        num_floors=10, idle_policy=_TargetFloorIdlePolicy(8), expected_door_state=DoorState.REPOSITIONING,
+    )
+    # Preempted at floor 4 on t=3 -> opens [3,4), boards [4,5) -> board_tick == 5 (no skipped floor!).
+    assert proj_same_floor["p1"].board_tick == 5
 
 
 def test_rollout_matches_engine_bypass_overflow_chasing_and_express() -> None:
@@ -301,6 +309,28 @@ def test_rollout_is_stop_jumping_and_handles_empty_car() -> None:
     assert (proj["p1"].board_tick, proj["p1"].alight_tick) == (501, 1004)
     assert (proj["p2"].board_tick, proj["p2"].alight_tick) == (1005, 2007)
     assert (proj["p1"].wait_time, proj["p1"].travel_time, proj["p1"].total_time) == (501, 503, 1004)
+
+    # Direct stop-jumping checks: full car jumps past intermediate waiter; chasing jumps to furthest.
+    all10 = frozenset(range(1, 11))
+    assert _next_stop_floor(
+        floor=1,
+        direction=Direction.UP,
+        onboard=[_SimPassenger("ob", 0, 1, 8, Direction.UP, 0)],
+        waiting=[_SimPassenger("w", 0, 3, 6, Direction.UP, None)],
+        capacity=1,
+        served_floors=all10,
+    ) == 8
+    assert _next_stop_floor(
+        floor=1,
+        direction=Direction.UP,
+        onboard=[],
+        waiting=[
+            _SimPassenger("w1", 0, 4, 1, Direction.DOWN, None),
+            _SimPassenger("w2", 0, 9, 2, Direction.DOWN, None),
+        ],
+        capacity=2,
+        served_floors=all10,
+    ) == 9
 
 
 # ---------------------------------------------------------------------------
@@ -607,6 +637,38 @@ def test_cli_cost_based_and_fair_cost_options(
         "--output-dir", str(tmp_path / "out_fd"),
     ]) == 0
     assert "Dispatcher: fair_cost" in capsys.readouterr().out
+
+    # Verify --fairness-weight and --fairness-exponent actually govern CLI dispatch decisions.
+    skewed_csv = tmp_path / "skewed.csv"
+    skewed_csv.write_text(
+        "time,id,source,dest\n"
+        "0,down1,8,1\n0,down2,8,1\n0,far1,20,1\n0,far2,19,1\n"
+        "2,l1,3,5\n3,l2,4,6\n5,l3,6,8\n7,l4,7,9\n9,l5,8,10\n"
+        "11,l6,9,11\n13,l7,10,12\n15,l8,11,13\n17,l9,12,14\n19,l10,13,15\n",
+        encoding="utf-8",
+    )
+    w0_path = tmp_path / "w0.json"
+    w1_path = tmp_path / "w1.json"
+    e1_path = tmp_path / "e1.json"
+    for weight, exp, out_p in (
+        ("0.0", "2.0", w0_path),
+        ("1.0", "2.0", w1_path),
+        ("1.0", "1.0", e1_path),
+    ):
+        assert cli_main([
+            str(skewed_csv), "--floors", "20", "--elevators", "2", "--capacity", "4",
+            "--starting-floors", "1,8", "--dispatcher", "fair_cost",
+            "--fairness-weight", weight, "--fairness-exponent", exp,
+            "--output-dir", str(tmp_path / f"out_{out_p.stem}"),
+            "--event-log-out", str(out_p),
+        ]) == 0
+        capsys.readouterr()
+    s_w0 = compute_summary(EventLog.from_json(w0_path.read_text(encoding="utf-8")))
+    s_w1 = compute_summary(EventLog.from_json(w1_path.read_text(encoding="utf-8")))
+    s_e1 = compute_summary(EventLog.from_json(e1_path.read_text(encoding="utf-8")))
+    assert s_w0.wait_time is not None and s_w1.wait_time is not None and s_e1.wait_time is not None
+    assert s_w1.wait_time.max < s_w0.wait_time.max
+    assert s_w1.wait_time.max < s_e1.wait_time.max
 
 
 def test_cli_fairness_flag_errors_have_no_traceback(
