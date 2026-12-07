@@ -18,6 +18,7 @@ from elevator_bus import (
     FairCostDispatcher,
     Request,
     SimulationConfig,
+    StayIdlePolicy,
     SummaryStats,
     SystemSnapshot,
     TimingConfig,
@@ -31,8 +32,10 @@ from elevator_bus import (
     list_dispatchers,
     list_idle_policies,
     register_dispatcher,
+    register_idle_policy,
     run_comparison,
     unregister_dispatcher,
+    unregister_idle_policy,
     write_comparison_outputs,
 )
 from elevator_bus.cli import build_compare_parser, build_parser, main as cli_main
@@ -138,6 +141,29 @@ def test_run_comparison_automatically_includes_custom_registered_dispatcher() ->
     finally:
         unregister_dispatcher(alias_name)
 
+    # Alias idle policy key differing from instance.name is preserved in EventLog and run.
+    idle_alias = "zzz_custom_idle_alias"
+    register_idle_policy(idle_alias, StayIdlePolicy)
+    try:
+        res_idle = run_comparison(
+            [Request(0, "p1", 1, 5)],
+            config=SimulationConfig(num_floors=6, num_elevators=2),
+            dispatchers=("round_robin",),
+            idle_policy=idle_alias,
+        )
+        assert res_idle.runs[0].idle_policy_name == idle_alias
+        assert res_idle.runs[0].event_log.idle_policy_name == idle_alias
+    finally:
+        unregister_idle_policy(idle_alias)
+
+    # Duplicate dispatcher instances sharing .name receive disambiguated unique labels.
+    dup_res = run_comparison(
+        [Request(0, "p1", 1, 5)],
+        config=SimulationConfig(num_floors=6, num_elevators=2),
+        dispatchers=[_HighestIdDispatcher(), _HighestIdDispatcher()],
+    )
+    assert [r.label for r in dup_res.runs] == ["highest_id_custom", "highest_id_custom #2"]
+
 
 # ---------------------------------------------------------------------------
 # Criterion 2: Idle policy, fairness Pareto, and express banking sweeps
@@ -182,6 +208,17 @@ def test_run_comparison_sweeps_idle_policies() -> None:
     )
     assert stay_run.summary.wait_time is not None and lobby_run.summary.wait_time is not None
     assert lobby_run.summary.wait_time.avg < stay_run.summary.wait_time.avg
+
+    # Single idle_policy parameter selects that policy without sweeping.
+    single_lobby = run_comparison(
+        reqs,
+        config=config,
+        dispatchers=("cost_based",),
+        idle_policy="return_to_lobby",
+    )
+    assert len(single_lobby.runs) == 1
+    assert single_lobby.runs[0].idle_policy_name == "return_to_lobby"
+    assert single_lobby.runs[0].event_log.to_dict() == lobby_run.event_log.to_dict()
 
 
 def test_run_comparison_fairness_weight_pareto_sweep(tmp_path: Path) -> None:
@@ -324,6 +361,38 @@ def test_build_banking_served_floors_layouts_and_car_expansion() -> None:
     expected_uneven = compute_balanced_bands(30, 2, cars_per_bank=(3, 2))
     assert uneven[:3] == (expected_uneven[0],) * 3
     assert uneven[3:] == (expected_uneven[1],) * 2
+
+    # Default num_banks (num_banks=None) adapts to elevator count: <=3 -> E banks, >=4 -> E//2 banks.
+    default_2 = build_banking_served_floors("equal_bands", num_floors=20, num_elevators=2)
+    assert default_2 is not None and len(set(default_2)) == 2
+    default_4 = build_banking_served_floors("equal_bands", num_floors=20, num_elevators=4)
+    assert default_4 is not None and len(set(default_4)) == 2
+    default_6 = build_banking_served_floors("equal_bands", num_floors=20, num_elevators=6)
+    assert default_6 is not None and len(set(default_6)) == 3
+
+    # floor_weights is forwarded to compute_balanced_bands and shifts band boundaries.
+    heavy_low = {2: 80.0}
+    weighted_bal = build_banking_served_floors(
+        "balanced_bands",
+        num_floors=20,
+        num_elevators=4,
+        num_banks=2,
+        floor_weights=heavy_low,
+    )
+    unweighted_bal = build_banking_served_floors(
+        "balanced_bands",
+        num_floors=20,
+        num_elevators=4,
+        num_banks=2,
+    )
+    expected_weighted = compute_balanced_bands(20, 2, cars_per_bank=(2, 2), floor_weights=heavy_low)
+    assert weighted_bal == (
+        expected_weighted[0],
+        expected_weighted[0],
+        expected_weighted[1],
+        expected_weighted[1],
+    )
+    assert weighted_bal != unweighted_bal
 
 
 def test_run_comparison_express_banking_sweep() -> None:
@@ -664,7 +733,108 @@ def test_cli_compare_from_workload_preset_is_deterministic_and_supports_sweeps(
         assert p2.exists()
         assert p1.read_text(encoding="utf-8") == p2.read_text(encoding="utf-8")
 
-    # Pareto + idle policy sweep via CLI.
+    # Changing only --seed produces a different workload.
+    out_seed_only = tmp_path / "wk_seed_only"
+    assert (
+        cli_main(
+            [
+                "compare",
+                "--workload",
+                "up_peak",
+                "--seed",
+                "99",
+                "--num-requests",
+                "18",
+                "--duration",
+                "40",
+                "--floors",
+                "10",
+                "--elevators",
+                "3",
+                "--dispatchers",
+                "round_robin",
+                "--output-dir",
+                str(out_seed_only),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    orig_log = EventLog.from_json((out1 / "round_robin.json").read_text(encoding="utf-8"))
+    seed_only_log = EventLog.from_json(
+        (out_seed_only / "round_robin.json").read_text(encoding="utf-8")
+    )
+    assert seed_only_log.events != orig_log.events
+
+    # --duration and --idle-policy govern the generated workload and run policy.
+    out_seed = tmp_path / "wk_seed"
+    assert (
+        cli_main(
+            [
+                "compare",
+                "--workload",
+                "up_peak",
+                "--seed",
+                "11",
+                "--num-requests",
+                "18",
+                "--duration",
+                "5",
+                "--floors",
+                "10",
+                "--elevators",
+                "3",
+                "--dispatchers",
+                "round_robin",
+                "--idle-policy",
+                "adaptive",
+                "--output-dir",
+                str(out_seed),
+            ]
+        )
+        == 0
+    )
+    seed_out = capsys.readouterr().out
+    _, seed_rows = _parse_table_rows(seed_out)
+    assert seed_rows[0]["Idle"] == "adaptive"
+    seed_log = EventLog.from_json((out_seed / "round_robin.json").read_text(encoding="utf-8"))
+    assert seed_log.idle_policy_name == "adaptive"
+    req_ticks = [ev.tick for ev in seed_log.events if ev.event_type.value == "requested"]
+    assert max(req_ticks) <= 5
+
+    # Explicit --served-floors with --workload filters generated trips so zero rows are rejected.
+    served_dir = tmp_path / "wk_served"
+    assert (
+        cli_main(
+            [
+                "compare",
+                "--workload",
+                "midday_interfloor",
+                "--seed",
+                "0",
+                "--num-requests",
+                "25",
+                "--duration",
+                "40",
+                "--floors",
+                "10",
+                "--elevators",
+                "2",
+                "--served-floors",
+                "1-5;1,6-10",
+                "--dispatchers",
+                "round_robin",
+                "--output-dir",
+                str(served_dir),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    served_log = EventLog.from_json((served_dir / "round_robin.json").read_text(encoding="utf-8"))
+    assert served_log.rejected == ()
+
+    # Pareto + fairness-exponent + idle policy sweep via CLI.
     pareto_dir = tmp_path / "pareto_cli"
     rc = cli_main(
         [
@@ -685,6 +855,8 @@ def test_cli_compare_from_workload_preset_is_deterministic_and_supports_sweeps(
             "fair_cost",
             "--fairness-weights",
             "0,1,2",
+            "--fairness-exponent",
+            "3.0",
             "--idle-policies",
             "stay,adaptive",
             "--output-dir",
@@ -695,6 +867,7 @@ def test_cli_compare_from_workload_preset_is_deterministic_and_supports_sweeps(
     pareto_out = capsys.readouterr().out
     _, pareto_rows = _parse_table_rows(pareto_out)
     assert len(pareto_rows) == 6
+    assert any("a=3" in row["Run"] for row in pareto_rows)
     assert len(list(pareto_dir.glob("*.json"))) == 6
 
     # Banking sweep with --workload tall_building_stress using preset default 60 floors.
