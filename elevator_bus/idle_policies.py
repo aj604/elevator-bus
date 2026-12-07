@@ -249,13 +249,7 @@ class AdaptiveIdlePolicy(IdlePolicy):
     def choose_targets(self, snapshot: SystemSnapshot) -> dict[int, int | None]:
         self._observe_tick(snapshot)
 
-        idle_cars: list[ElevatorSnapshot] = []
-        for car in snapshot.elevators:
-            if _accepts_idle_target(car):
-                idle_cars.append(car)
-            else:
-                self._last_retarget_tick.pop(car.id, None)
-
+        idle_cars = [car for car in snapshot.elevators if _accepts_idle_target(car)]
         if not idle_cars:
             return {}
 
@@ -270,14 +264,6 @@ class AdaptiveIdlePolicy(IdlePolicy):
             bank_targets = _weighted_quantiles(served, weights, len(bank_cars))
             for car, desired in _match_cars_to_targets(bank_cars, bank_targets):
                 last_retarget = self._last_retarget_tick.get(car.id)
-                if (
-                    last_retarget is not None
-                    and car.idle_since_tick is not None
-                    and last_retarget < car.idle_since_tick
-                ):
-                    self._last_retarget_tick.pop(car.id, None)
-                    last_retarget = None
-
                 in_retarget_cooldown = (
                     last_retarget is not None
                     and (tick - last_retarget) < self._idle_cooldown_ticks

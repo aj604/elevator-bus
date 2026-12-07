@@ -521,15 +521,27 @@ def test_adaptive_reset_ensures_determinism_across_repeated_runs() -> None:
     assert_log_invariants(log_reused)
     assert log_reused.to_json() == log_fresh.to_json()
 
-    # Also verify changing idle_prior_weights on a subsequent run resets config prior properly.
+    # Also verify changing idle_prior_weights and resetting retarget cooldown across runs:
+    # Run 1 triggers a late retarget at tick >= 15 (after a Floor 10 burst on tick 15),
+    # then Run 2 must immediately allow repositioning at tick 3 (stale last_retarget cleared).
+    simulate(
+        [(15, "b1", 10, 1), (15, "b2", 10, 1), (15, "b3", 10, 1), (30, "end", 1, 2)],
+        num_floors=10,
+        num_elevators=2,
+        starting_floors=(1, 1),
+        dispatcher=_FixedCarDispatcher(0),
+        idle_prior_weights={1: 1.0},
+        idle_policy=policy,
+    )
     log_second_prior = simulate(
         [(20, "p1", 1, 2)],
         num_floors=10,
-        num_elevators=1,
-        starting_floors=(5,),
+        num_elevators=2,
+        starting_floors=(5, 5),
         idle_prior_weights={1: 10.0},
         idle_policy=policy,
     )
+    assert log_second_prior.ticks[3].elevators[1].door_state is DoorState.REPOSITIONING
     assert log_second_prior.ticks[19].elevators[0].floor == 1
 
 
@@ -833,18 +845,46 @@ def test_adaptive_same_tick_call_is_idempotent_and_multi_tick_gap_decays() -> No
         decay=0.5,
         idle_cooldown_ticks=0,
         deadband_floors=0,
-        prior_weights={1: 0.5},
+        prior_weights={1: 0.4},
     )
     car = _make_car(0, floor=5, idle_since_tick=0)
-    # At tick 0, 1 request from floor 10 -> w(1)=0.5, w(10)=1.0 -> target 10.
+    # At tick 0, 1 request from floor 10 -> w(1)=0.4, w(10)=1.0 -> target 10.
     snap0 = _make_snapshot(0, (car,), revealed=(Request(0, "p1", 10, 1),))
     assert policy.choose_targets(snap0) == {0: 10}
-    # Re-calling on tick 0 must NOT double-count floor 10.
+    # Re-calling on tick 0 must NOT double-count floor 10 (if doubled to 2.0,
+    # tick 2 decay 2.0 * 0.25 = 0.5 > 0.4 would fail to flip to floor 1).
     assert policy.choose_targets(snap0) == {0: 10}
 
-    # Jump to tick 2 (dt=2): w(10) decays by 0.5**2 = 0.25 < w(1)=0.5 -> target flips to 1.
+    # Jump to tick 2 (dt=2): w(10) decays by 0.5**2 = 0.25 < w(1)=0.4 -> target flips to 1.
     snap2 = _make_snapshot(2, (car,))
     assert policy.choose_targets(snap2) == {0: 1}
+
+
+def test_adaptive_retarget_cooldown_holds_idle_car_after_short_hop() -> None:
+    # Car starts IDLE at floor 1 (idle_since_tick=0), hops 2 floors to floor 3 at tick 4
+    # (arriving IDLE at tick 6). With cooldown=4, retarget cooldown holds it IDLE at floor 3
+    # on ticks 6-7 even when demand shifts to floor 10, then allows departure on tick 8.
+    policy = AdaptiveIdlePolicy(
+        decay=1.0,
+        idle_cooldown_ticks=4,
+        deadband_floors=1,
+        prior_weights={3: 1.0},
+    )
+    assert policy.choose_targets(_make_snapshot(4, (_make_car(0, floor=1, idle_since_tick=0),))) == {
+        0: 3
+    }
+    # Tick 6: arrived IDLE at floor 3; massive burst at floor 10, still within cooldown (6 - 4 < 4).
+    burst = tuple(Request(6, f"b{i}", 10, 1) for i in range(5))
+    assert policy.choose_targets(
+        _make_snapshot(6, (_make_car(0, floor=3, idle_since_tick=0),), revealed=burst)
+    ) == {0: None}
+    assert policy.choose_targets(
+        _make_snapshot(7, (_make_car(0, floor=3, idle_since_tick=0),))
+    ) == {0: None}
+    # Tick 8: 8 - 4 == 4 -> retarget cooldown elapsed, departs toward floor 10.
+    assert policy.choose_targets(
+        _make_snapshot(8, (_make_car(0, floor=3, idle_since_tick=0),))
+    ) == {0: 10}
 
 
 @pytest.mark.parametrize(
