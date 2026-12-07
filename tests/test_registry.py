@@ -8,8 +8,6 @@ from pathlib import Path
 import pytest
 
 from elevator_bus import (
-    DISPATCHER_REGISTRY,
-    IDLE_POLICY_REGISTRY,
     Dispatcher,
     DoorState,
     EventType,
@@ -17,11 +15,10 @@ from elevator_bus import (
     Request,
     RoundRobinDispatcher,
     StayIdlePolicy,
-    StrategyRegistry,
     SystemSnapshot,
     UnknownStrategyError,
-    get_dispatcher,
-    get_idle_policy,
+    create_dispatcher,
+    create_idle_policy,
     list_dispatchers,
     list_idle_policies,
     register_dispatcher,
@@ -67,59 +64,65 @@ def registered_custom_strategies() -> Iterator[tuple[str, str]]:
     try:
         yield d_name, p_name
     finally:
-        if d_name in DISPATCHER_REGISTRY:
+        if d_name in list_dispatchers():
             unregister_dispatcher(d_name)
-        if p_name in IDLE_POLICY_REGISTRY:
+        if p_name in list_idle_policies():
             unregister_idle_policy(p_name)
 
 
 def test_default_registries_prepopulated() -> None:
-    assert "round_robin" in DISPATCHER_REGISTRY
     assert "round_robin" in list_dispatchers()
-    assert "stay" in IDLE_POLICY_REGISTRY
     assert "stay" in list_idle_policies()
 
-    d1 = get_dispatcher("round_robin")
-    d2 = get_dispatcher("round_robin")
+    d1 = create_dispatcher("round_robin")
+    d2 = create_dispatcher("round_robin")
     assert isinstance(d1, RoundRobinDispatcher)
     assert isinstance(d2, RoundRobinDispatcher)
     assert d1 is not d2
 
-    p1 = get_idle_policy("stay")
-    p2 = get_idle_policy("stay")
+    p1 = create_idle_policy("stay")
+    p2 = create_idle_policy("stay")
     assert isinstance(p1, StayIdlePolicy)
     assert isinstance(p2, StayIdlePolicy)
     assert p1 is not p2
 
 
 def test_registry_lookup_and_validation_errors() -> None:
-    reg: StrategyRegistry[Dispatcher] = StrategyRegistry("dispatcher", Dispatcher)
-    reg.register("alpha", RoundRobinDispatcher)
-    assert list(reg) == ["alpha"]
-    assert len(reg) == 1
+    temp_name = "_test_temp_dispatcher"
+    bad_return_name = "_test_bad_return_dispatcher"
+    try:
+        register_dispatcher(temp_name, RoundRobinDispatcher)
+        assert temp_name in list_dispatchers()
 
-    with pytest.raises(UnknownStrategyError, match="Unknown dispatcher 'missing'; available: alpha"):
-        reg.create("missing")
+        with pytest.raises(UnknownStrategyError, match="Unknown dispatcher 'missing'; available:"):
+            create_dispatcher("missing")
 
-    with pytest.raises(UnknownStrategyError, match="Unknown dispatcher 'missing'"):
-        reg.unregister("missing")
+        with pytest.raises(UnknownStrategyError, match="Unknown dispatcher 'missing'"):
+            unregister_dispatcher("missing")
 
-    with pytest.raises(ValueError, match="already registered"):
-        reg.register("alpha", _LastEligibleDispatcher)
+        with pytest.raises(ValueError, match="already registered"):
+            register_dispatcher(temp_name, _LastEligibleDispatcher)
 
-    reg.register("alpha", _LastEligibleDispatcher, replace=True)
-    assert isinstance(reg.create("alpha"), _LastEligibleDispatcher)
+        register_dispatcher(temp_name, _LastEligibleDispatcher, replace=True)
+        assert isinstance(create_dispatcher(temp_name), _LastEligibleDispatcher)
 
-    for bad_name in ("", "   ", " lead", "trail "):
-        with pytest.raises(ValueError, match="non-empty string"):
-            reg.register(bad_name, RoundRobinDispatcher)
+        for bad_name in ("", "   ", " lead", "trail "):
+            with pytest.raises(ValueError, match="non-empty string"):
+                register_dispatcher(bad_name, RoundRobinDispatcher)
 
-    with pytest.raises(TypeError, match="must be callable"):
-        reg.register("not_callable", "oops")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="must be callable"):
+            register_dispatcher("_test_not_callable", "oops")  # type: ignore[arg-type]
 
-    reg.register("bad_return", lambda: "not_a_dispatcher")  # type: ignore[arg-type,return-value]
-    with pytest.raises(TypeError, match="expected Dispatcher"):
-        reg.create("bad_return")
+        register_dispatcher(
+            bad_return_name,
+            lambda: "not_a_dispatcher",  # type: ignore[arg-type,return-value]
+        )
+        with pytest.raises(TypeError, match="expected Dispatcher"):
+            create_dispatcher(bad_return_name)
+    finally:
+        for name in (temp_name, bad_return_name):
+            if name in list_dispatchers():
+                unregister_dispatcher(name)
 
 
 def test_simulate_accepts_registered_strategy_names_and_matches_instances() -> None:
@@ -143,6 +146,22 @@ def test_simulate_accepts_registered_strategy_names_and_matches_instances() -> N
     assert_log_invariants(log_by_name)
     assert log_by_name.to_json() == log_default.to_json()
     assert log_by_name.to_json() == log_by_instance.to_json()
+
+
+def test_simulate_defaults_independent_of_registry_mutation() -> None:
+    """Default simulate() stays on RoundRobinDispatcher/StayIdlePolicy even if overridden."""
+    register_dispatcher("round_robin", _LastEligibleDispatcher, replace=True)
+    register_idle_policy("stay", _TopFloorIdlePolicy, replace=True)
+    try:
+        log = simulate([(0, "p1", 1, 3)], num_floors=5, num_elevators=2)
+        assert_log_invariants(log)
+        assert log.dispatcher_name == "round_robin"
+        assert log.idle_policy_name == "stay"
+        assigned = [e.elevator_id for e in log.events if e.event_type is EventType.ASSIGNED]
+        assert assigned == [0]
+    finally:
+        register_dispatcher("round_robin", RoundRobinDispatcher, replace=True)
+        register_idle_policy("stay", StayIdlePolicy, replace=True)
 
 
 def test_simulate_rejects_unknown_strategy_names_and_bad_types() -> None:
@@ -193,11 +212,14 @@ def test_cli_reads_choices_from_shared_registry_and_auto_discovers_custom(
     d_name, p_name = registered_custom_strategies
 
     parser = build_parser()
-    actions = {a.dest: a for a in parser._actions}
-    assert tuple(actions["dispatcher"].choices) == list_dispatchers()  # type: ignore[arg-type]
-    assert tuple(actions["idle_policy"].choices) == list_idle_policies()  # type: ignore[arg-type]
-    assert d_name in actions["dispatcher"].choices  # type: ignore[operator]
-    assert p_name in actions["idle_policy"].choices  # type: ignore[operator]
+    help_text = parser.format_help()
+    assert d_name in help_text
+    assert p_name in help_text
+    parsed = parser.parse_args(
+        ["dummy.csv", "--dispatcher", d_name, "--idle-policy", p_name]
+    )
+    assert parsed.dispatcher == d_name
+    assert parsed.idle_policy == p_name
 
     csv_path = tmp_path / "requests.csv"
     csv_path.write_text("time,id,source,dest\n0,p1,1,4\n1,p2,2,5\n", encoding="utf-8")

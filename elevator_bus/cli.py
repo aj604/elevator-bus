@@ -122,13 +122,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dispatcher",
         choices=list_dispatchers(),
-        default=RoundRobinDispatcher.name,
+        default=None,
         help=f"Dispatcher strategy (default: {RoundRobinDispatcher.name})",
     )
     parser.add_argument(
         "--idle-policy",
         choices=list_idle_policies(),
-        default=StayIdlePolicy.name,
+        default=None,
         help=f"Idle staging policy (default: {StayIdlePolicy.name})",
     )
     parser.add_argument(

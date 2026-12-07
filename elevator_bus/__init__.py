@@ -35,20 +35,19 @@ from elevator_bus.models import (
     serves_trip,
 )
 from elevator_bus.strategies import (
-    DISPATCHER_REGISTRY,
-    IDLE_POLICY_REGISTRY,
     Dispatcher,
     IdlePolicy,
     RoundRobinDispatcher,
     StayIdlePolicy,
-    StrategyRegistry,
     UnknownStrategyError,
-    get_dispatcher,
-    get_idle_policy,
+    create_dispatcher,
+    create_idle_policy,
     list_dispatchers,
     list_idle_policies,
     register_dispatcher,
     register_idle_policy,
+    resolve_dispatcher,
+    resolve_idle_policy,
     unregister_dispatcher,
     unregister_idle_policy,
 )
@@ -101,24 +100,15 @@ def simulate(
     else:
         config = SimulationConfig(timing=TimingConfig(**timing_kwargs), **config_kwargs)
 
-    resolved_dispatcher = DISPATCHER_REGISTRY.resolve(
-        dispatcher, default=RoundRobinDispatcher.name
-    )
-    resolved_idle_policy = IDLE_POLICY_REGISTRY.resolve(
-        idle_policy, default=StayIdlePolicy.name
-    )
-
     return run_simulation(
         requests,
         config=config,
-        dispatcher=resolved_dispatcher,
-        idle_policy=resolved_idle_policy,
+        dispatcher=resolve_dispatcher(dispatcher),
+        idle_policy=resolve_idle_policy(idle_policy),
     )
 
 
 __all__ = [
-    "DISPATCHER_REGISTRY",
-    "IDLE_POLICY_REGISTRY",
     "Direction",
     "Dispatcher",
     "DistributionStats",
@@ -137,17 +127,16 @@ __all__ = [
     "RoundRobinDispatcher",
     "SimulationConfig",
     "StayIdlePolicy",
-    "StrategyRegistry",
     "SummaryStats",
     "SystemSnapshot",
     "TickSnapshot",
     "TimingConfig",
     "UnknownStrategyError",
     "compute_summary",
+    "create_dispatcher",
+    "create_idle_policy",
     "format_positions_csv",
     "format_summary",
-    "get_dispatcher",
-    "get_idle_policy",
     "list_dispatchers",
     "list_idle_policies",
     "load_requests_csv",
