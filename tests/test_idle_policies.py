@@ -221,6 +221,7 @@ def test_cli_idle_prior_weights_end_to_end(
         '["1", 2]',
         '{"not_int": 2}',
         '{"1": true}',
+        '{"1": 2, "1": 3}',
         '{"1": 2, "01": 3}',
         "1:-1",
         "99:2",

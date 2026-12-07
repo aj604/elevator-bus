@@ -70,17 +70,13 @@ def _parse_idle_prior_weights(raw: str) -> dict[int, float]:
         raise argparse.ArgumentTypeError("idle-prior-weights cannot be empty")
     if text.startswith("{"):
         try:
-            parsed = json.loads(text)
+            pairs = json.loads(text, object_pairs_hook=list)
         except json.JSONDecodeError as exc:
             raise argparse.ArgumentTypeError(
                 f"invalid JSON for idle-prior-weights: {exc}"
             ) from exc
-        if not isinstance(parsed, dict):
-            raise argparse.ArgumentTypeError(
-                "idle-prior-weights JSON must be an object mapping floor to weight"
-            )
         weights: dict[int, float] = {}
-        for raw_floor, raw_weight in parsed.items():
+        for raw_floor, raw_weight in pairs:
             try:
                 floor = int(raw_floor)
             except (TypeError, ValueError) as exc:
