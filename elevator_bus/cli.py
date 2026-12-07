@@ -19,6 +19,7 @@ from elevator_bus import (
     simulate,
     write_positions_csv,
     write_summary,
+    write_viewer_html,
 )
 from elevator_bus.io import write_text
 
@@ -155,6 +156,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional output path to write the full EventLog JSON",
     )
+    parser.add_argument(
+        "--viewer-out",
+        type=Path,
+        default=None,
+        help="Optional output path to write a self-contained offline 3D replay viewer HTML",
+    )
     return parser
 
 
@@ -200,6 +207,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     write_summary(summary, summary_path)
     if args.event_log_out is not None:
         write_text(args.event_log_out, log.to_json(indent=2))
+    if args.viewer_out is not None:
+        write_viewer_html(log, args.viewer_out)
 
     print(format_summary(summary), end="")
     return 0

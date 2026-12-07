@@ -52,6 +52,24 @@ from elevator_bus.strategies import (
     unregister_dispatcher,
     unregister_idle_policy,
 )
+from elevator_bus.viewer import (
+    BoundingBox3D,
+    ShaftLayout,
+    ShaftPosition,
+    build_viewer_payload,
+    compute_shaft_layout,
+    render_viewer_html,
+    write_viewer_html,
+)
+from elevator_bus.workloads import (
+    WORKLOAD_GENERATORS,
+    generate_down_peak,
+    generate_midday_interfloor,
+    generate_tall_building_stress,
+    generate_up_peak,
+    generate_workload,
+    list_workload_regimes,
+)
 
 
 def _given(**kwargs: Any) -> dict[str, Any]:
@@ -117,6 +135,7 @@ def simulate(
 
 
 __all__ = [
+    "BoundingBox3D",
     "Direction",
     "Dispatcher",
     "DistributionStats",
@@ -133,6 +152,8 @@ __all__ = [
     "RejectedRow",
     "Request",
     "RoundRobinDispatcher",
+    "ShaftLayout",
+    "ShaftPosition",
     "SimulationConfig",
     "StayIdlePolicy",
     "SummaryStats",
@@ -140,16 +161,26 @@ __all__ = [
     "TickSnapshot",
     "TimingConfig",
     "UnknownStrategyError",
+    "WORKLOAD_GENERATORS",
+    "build_viewer_payload",
+    "compute_shaft_layout",
     "compute_summary",
     "create_dispatcher",
     "create_idle_policy",
     "format_positions_csv",
     "format_summary",
+    "generate_down_peak",
+    "generate_midday_interfloor",
+    "generate_tall_building_stress",
+    "generate_up_peak",
+    "generate_workload",
     "list_dispatchers",
     "list_idle_policies",
+    "list_workload_regimes",
     "load_requests_csv",
     "register_dispatcher",
     "register_idle_policy",
+    "render_viewer_html",
     "run_simulation",
     "serves_trip",
     "simulate",
@@ -157,4 +188,5 @@ __all__ = [
     "unregister_idle_policy",
     "write_positions_csv",
     "write_summary",
+    "write_viewer_html",
 ]
