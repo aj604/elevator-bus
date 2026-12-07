@@ -40,6 +40,15 @@ from elevator_bus.strategies import (
     RoundRobinDispatcher,
     StayIdlePolicy,
 )
+from elevator_bus.viewer import (
+    BoundingBox3D,
+    ShaftLayout,
+    ShaftPosition,
+    build_viewer_payload,
+    compute_shaft_layout,
+    render_viewer_html,
+    write_viewer_html,
+)
 from elevator_bus.workloads import (
     WORKLOAD_GENERATORS,
     generate_down_peak,
@@ -107,6 +116,7 @@ def simulate(
 
 
 __all__ = [
+    "BoundingBox3D",
     "Direction",
     "Dispatcher",
     "DistributionStats",
@@ -123,6 +133,8 @@ __all__ = [
     "RejectedRow",
     "Request",
     "RoundRobinDispatcher",
+    "ShaftLayout",
+    "ShaftPosition",
     "SimulationConfig",
     "StayIdlePolicy",
     "SummaryStats",
@@ -130,6 +142,8 @@ __all__ = [
     "TickSnapshot",
     "TimingConfig",
     "WORKLOAD_GENERATORS",
+    "build_viewer_payload",
+    "compute_shaft_layout",
     "compute_summary",
     "format_positions_csv",
     "format_summary",
@@ -140,9 +154,11 @@ __all__ = [
     "generate_workload",
     "list_workload_regimes",
     "load_requests_csv",
+    "render_viewer_html",
     "run_simulation",
     "serves_trip",
     "simulate",
     "write_positions_csv",
     "write_summary",
+    "write_viewer_html",
 ]
