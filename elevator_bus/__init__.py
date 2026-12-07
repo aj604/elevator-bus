@@ -40,6 +40,15 @@ from elevator_bus.strategies import (
     RoundRobinDispatcher,
     StayIdlePolicy,
 )
+from elevator_bus.workloads import (
+    WORKLOAD_GENERATORS,
+    generate_down_peak,
+    generate_midday_interfloor,
+    generate_tall_building_stress,
+    generate_up_peak,
+    generate_workload,
+    list_workload_regimes,
+)
 
 
 def _given(**kwargs: Any) -> dict[str, Any]:
@@ -120,9 +129,16 @@ __all__ = [
     "SystemSnapshot",
     "TickSnapshot",
     "TimingConfig",
+    "WORKLOAD_GENERATORS",
     "compute_summary",
     "format_positions_csv",
     "format_summary",
+    "generate_down_peak",
+    "generate_midday_interfloor",
+    "generate_tall_building_stress",
+    "generate_up_peak",
+    "generate_workload",
+    "list_workload_regimes",
     "load_requests_csv",
     "run_simulation",
     "serves_trip",
