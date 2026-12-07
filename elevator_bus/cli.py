@@ -8,6 +8,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from elevator_bus import (
+    Dispatcher,
+    FairCostDispatcher,
     RoundRobinDispatcher,
     SimulationConfig,
     StayIdlePolicy,
@@ -182,6 +184,24 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Dispatcher strategy (default: {RoundRobinDispatcher.name})",
     )
     parser.add_argument(
+        "--fairness-weight",
+        type=float,
+        default=None,
+        help=(
+            "Fairness penalty weight (lambda) for --dispatcher fair_cost "
+            f"(default: {FairCostDispatcher.DEFAULT_FAIRNESS_WEIGHT})"
+        ),
+    )
+    parser.add_argument(
+        "--fairness-exponent",
+        type=float,
+        default=None,
+        help=(
+            "Wait-time penalty exponent (alpha) for --dispatcher fair_cost "
+            f"(default: {FairCostDispatcher.DEFAULT_FAIRNESS_EXPONENT})"
+        ),
+    )
+    parser.add_argument(
         "--idle-policy",
         choices=list_idle_policies(),
         default=None,
@@ -247,6 +267,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
+    dispatcher: Dispatcher | str | None = args.dispatcher
+    if args.fairness_weight is not None or args.fairness_exponent is not None:
+        if args.dispatcher != FairCostDispatcher.name:
+            parser.error(
+                "--fairness-weight and --fairness-exponent require --dispatcher fair_cost"
+            )
+        try:
+            dispatcher = FairCostDispatcher(
+                fairness_weight=(
+                    FairCostDispatcher.DEFAULT_FAIRNESS_WEIGHT
+                    if args.fairness_weight is None
+                    else args.fairness_weight
+                ),
+                fairness_exponent=(
+                    FairCostDispatcher.DEFAULT_FAIRNESS_EXPONENT
+                    if args.fairness_exponent is None
+                    else args.fairness_exponent
+                ),
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+
     try:
         rows = load_requests_csv(args.requests_csv)
     except OSError as exc:
@@ -257,7 +299,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     log = simulate(
         rows,
         config=config,
-        dispatcher=args.dispatcher,
+        dispatcher=dispatcher,
         idle_policy=args.idle_policy,
     )
     summary = compute_summary(log)

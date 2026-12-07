@@ -6,6 +6,12 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
+from elevator_bus.cost_dispatchers import (
+    CostBasedDispatcher,
+    FairCostDispatcher,
+    PassengerProjection,
+    rollout_car,
+)
 from elevator_bus.engine import InvalidAssignmentError, run_simulation
 from elevator_bus.idle_policies import (
     AdaptiveIdlePolicy,
@@ -39,6 +45,11 @@ from elevator_bus.models import (
     TickSnapshot,
     TimingConfig,
     serves_trip,
+)
+from elevator_bus.spatial import (
+    NearestCarDispatcher,
+    ZoneBasedDispatcher,
+    compute_balanced_bands,
 )
 from elevator_bus.strategies import (
     Dispatcher,
@@ -142,6 +153,7 @@ def simulate(
 __all__ = [
     "AdaptiveIdlePolicy",
     "BoundingBox3D",
+    "CostBasedDispatcher",
     "Direction",
     "Dispatcher",
     "DistributionStats",
@@ -151,9 +163,12 @@ __all__ = [
     "ElevatorTickState",
     "EventLog",
     "EventType",
+    "FairCostDispatcher",
     "IdlePolicy",
     "InvalidAssignmentError",
+    "NearestCarDispatcher",
     "PassengerEvent",
+    "PassengerProjection",
     "PassengerSnapshot",
     "RejectedRow",
     "Request",
@@ -170,7 +185,9 @@ __all__ = [
     "TimingConfig",
     "UnknownStrategyError",
     "WORKLOAD_GENERATORS",
+    "ZoneBasedDispatcher",
     "build_viewer_payload",
+    "compute_balanced_bands",
     "compute_shaft_layout",
     "compute_summary",
     "create_dispatcher",
@@ -189,6 +206,7 @@ __all__ = [
     "register_dispatcher",
     "register_idle_policy",
     "render_viewer_html",
+    "rollout_car",
     "run_simulation",
     "serves_trip",
     "simulate",
