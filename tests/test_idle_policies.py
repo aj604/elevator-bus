@@ -205,7 +205,8 @@ def test_cli_idle_prior_weights_end_to_end(
     log = EventLog.from_dict(data)
     assert_log_invariants(log)
     assert log.idle_policy_name == "adaptive"
-    assert dict(log.config.idle_prior_weights or {}) == expected_weights
+    assert log.config.idle_prior_weights is not None
+    assert dict(log.config.idle_prior_weights) == expected_weights
 
 
 @pytest.mark.parametrize(
@@ -546,6 +547,80 @@ def test_adaptive_reset_ensures_determinism_across_repeated_runs() -> None:
     assert log_second_prior.ticks[19].elevators[0].floor == 1
 
 
+def test_adaptive_reset_clears_last_tick_for_early_burst_on_reuse() -> None:
+    policy = AdaptiveIdlePolicy(decay=0.90, idle_cooldown_ticks=2, deadband_floors=1)
+
+    # First run advances internal _last_tick past tick 30.
+    simulate(
+        [(30, "late", 1, 2)],
+        num_floors=10,
+        num_elevators=2,
+        idle_policy=policy,
+    )
+
+    # Second run on the same policy has an early Floor 9 burst (ticks 0..5 < prev_last_tick).
+    # If reset() failed to clear _last_tick, _observe_tick would drop the burst and Car 1
+    # would stay at the Floor 1 default prior instead of shifting to Floor 9.
+    early_burst = [(t, f"b{t}", 9, 8) for t in range(6)] + [(25, "end", 1, 2)]
+    log_reused = simulate(
+        early_burst,
+        num_floors=10,
+        num_elevators=2,
+        starting_floors=(1, 1),
+        dispatcher=_FixedCarDispatcher(0),
+        idle_policy=policy,
+    )
+    log_fresh = simulate(
+        early_burst,
+        num_floors=10,
+        num_elevators=2,
+        starting_floors=(1, 1),
+        dispatcher=_FixedCarDispatcher(0),
+        idle_policy=AdaptiveIdlePolicy(decay=0.90, idle_cooldown_ticks=2, deadband_floors=1),
+    )
+    assert_log_invariants(log_reused)
+    assert log_reused.to_json() == log_fresh.to_json()
+    assert log_reused.ticks[12].elevators[1].floor == 9
+
+
+def test_adaptive_reset_clears_config_prior_weights_when_none() -> None:
+    policy = AdaptiveIdlePolicy()
+
+    # First run sets an explicit non-lobby config prior favouring Floor 10.
+    simulate(
+        [(20, "p1", 1, 2)],
+        num_floors=10,
+        num_elevators=3,
+        starting_floors=(5, 5, 5),
+        idle_prior_weights={10: 10.0},
+        idle_policy=policy,
+    )
+
+    # Second run omits idle_prior_weights (None): must revert to the default lobby-favoured prior
+    # and match a fresh AdaptiveIdlePolicy() rather than retaining stale {10: 10.0}.
+    reqs = [(25, "p1", 1, 2)]
+    log_reused = simulate(
+        reqs,
+        num_floors=10,
+        num_elevators=3,
+        starting_floors=(10, 10, 10),
+        idle_prior_weights=None,
+        idle_policy=policy,
+    )
+    log_fresh = simulate(
+        reqs,
+        num_floors=10,
+        num_elevators=3,
+        starting_floors=(10, 10, 10),
+        idle_prior_weights=None,
+        idle_policy=AdaptiveIdlePolicy(),
+    )
+    assert_log_invariants(log_reused)
+    assert log_reused.to_json() == log_fresh.to_json()
+    settled = sorted(e.floor for e in log_reused.ticks[24].elevators)
+    assert settled.count(1) == 2
+
+
 def test_adaptive_zero_peeking() -> None:
     base_reqs = [
         (0, "p1", 1, 4),
@@ -603,6 +678,47 @@ def test_adaptive_shifts_toward_observed_demand_and_decays_back() -> None:
     # After 60+ quiet ticks with decay=0.90, observed demand decays away and Car 1 drifts
     # back toward the default building prior.
     assert log_with_burst.ticks[75].elevators[1].floor < 9
+
+
+def test_adaptive_observes_requests_while_all_cars_are_busy() -> None:
+    # Single-car run: car 0 is busy (MOVING / door phases) throughout the entire Floor 9 burst
+    # at ticks 0..7, so idle_cars is empty on every reveal tick. After delivering all burst
+    # passengers to Floor 1 and becoming IDLE there, adaptive must still shift staging to Floor 9
+    # rather than staying at the Floor 1 default prior.
+    burst = [(t, f"b{t}", 9, 1) for t in range(8)]
+    sentinel = [(55, "end", 1, 2)]
+    log = simulate(
+        burst + sentinel,
+        num_floors=10,
+        num_elevators=1,
+        starting_floors=(1,),
+        idle_policy="adaptive",
+    )
+    assert_log_invariants(log)
+
+    # Confirm no car was idle or repositioning on any tick when burst requests were revealed.
+    for t in range(8):
+        assert all(
+            car.door_state not in (DoorState.IDLE, DoorState.REPOSITIONING)
+            for car in log.ticks[t].elevators
+        )
+
+    # Confirm the car delivered everyone to Floor 1 and went IDLE there before repositioning.
+    last_burst_alight = max(
+        ev.tick
+        for ev in log.events
+        if ev.event_type is EventType.ALIGHTED and ev.passenger_id.startswith("b")
+    )
+    idle_at_lobby = next(
+        t.tick
+        for t in log.ticks[last_burst_alight:55]
+        if t.elevators[0].door_state is DoorState.IDLE
+    )
+    assert log.ticks[idle_at_lobby].elevators[0].floor == 1
+
+    # Once cooldown expires, observed Floor 9 demand shifts the car up to Floor 9 before tick 55.
+    assert log.ticks[54].elevators[0].floor == 9
+    assert log.ticks[54].elevators[0].door_state is DoorState.IDLE
 
 
 def test_adaptive_stacks_multiple_cars_at_lobby_when_share_exceeds_one_over_k() -> None:
@@ -757,7 +873,7 @@ def test_adaptive_preserves_in_flight_repositioning_during_cooldown_and_deadband
     assert 0 not in t4
 
     # Tick 6 (cooldown elapsed: 6 - 3 == 3): demand is still at Floor 1 (|1 - 10| > 1).
-    # Car is at Floor 4 (|1 - 4| > 1) -> retargets to Floor 1.
+    # Car is at Floor 4 (|1 - 4| > 1) -> retargets to Floor 1 and starts a fresh cooldown.
     car_repo_6 = _make_car(
         0,
         floor=4,
@@ -768,6 +884,88 @@ def test_adaptive_preserves_in_flight_repositioning_during_cooldown_and_deadband
     )
     t6 = policy.choose_targets(_make_snapshot(6, (car_repo_6,)))
     assert t6 == {0: 1}
+
+    # Tick 7 (within fresh cooldown of tick 6: 7 - 6 == 1 < 3): strong opposing burst at Floor 10.
+    # Must omit car 0 so the fresh cooldown prevents immediate reversal.
+    car_repo_7 = _make_car(
+        0,
+        floor=3,
+        door_state=DoorState.REPOSITIONING,
+        direction=Direction.DOWN,
+        idle_target=1,
+        idle_since_tick=0,
+    )
+    t7 = policy.choose_targets(
+        _make_snapshot(
+            7,
+            (car_repo_7,),
+            revealed=tuple(Request(7, f"opp{i}", 10, 1) for i in range(20)),
+        )
+    )
+    assert 0 not in t7
+
+    # Tick 8 (still within fresh cooldown: 8 - 6 == 2 < 3): still omitted.
+    car_repo_8 = _make_car(
+        0,
+        floor=2,
+        door_state=DoorState.REPOSITIONING,
+        direction=Direction.DOWN,
+        idle_target=1,
+        idle_since_tick=0,
+    )
+    t8 = policy.choose_targets(_make_snapshot(8, (car_repo_8,)))
+    assert 0 not in t8
+
+    # Tick 9 (fresh cooldown elapsed: 9 - 6 == 3): car may now retarget to Floor 10.
+    car_at_9 = _make_car(
+        0,
+        floor=1,
+        door_state=DoorState.IDLE,
+        direction=Direction.IDLE,
+        idle_target=None,
+        idle_since_tick=0,
+    )
+    t9 = policy.choose_targets(_make_snapshot(9, (car_at_9,)))
+    assert t9 == {0: 10}
+
+
+def test_adaptive_midflight_cancel_starts_fresh_retarget_cooldown() -> None:
+    # Mid-flight REPOSITIONING cancellation (when desired is within deadband of current floor)
+    # must also record _last_retarget_tick so the newly stopped car does not immediately thrash.
+    policy = AdaptiveIdlePolicy(
+        decay=1.0,
+        idle_cooldown_ticks=3,
+        deadband_floors=1,
+        prior_weights={10: 1.0},
+    )
+    car_at_4 = _make_car(
+        0,
+        floor=4,
+        door_state=DoorState.REPOSITIONING,
+        direction=Direction.UP,
+        idle_target=10,
+        idle_since_tick=0,
+    )
+    # Tick 4: demand shifts to Floor 5 (|5 - 10| > 1, |5 - 4| <= 1) -> cancels move ({0: None}).
+    t4 = policy.choose_targets(
+        _make_snapshot(4, (car_at_4,), revealed=tuple(Request(4, f"c{i}", 5, 1) for i in range(5)))
+    )
+    assert t4 == {0: None}
+
+    # Ticks 5-6 (within fresh cooldown of tick 4): opposing Floor 10 burst must keep car IDLE.
+    car_idle_4 = _make_car(0, floor=4, door_state=DoorState.IDLE, idle_since_tick=0)
+    t5 = policy.choose_targets(
+        _make_snapshot(
+            5,
+            (car_idle_4,),
+            revealed=tuple(Request(5, f"o{i}", 10, 1) for i in range(20)),
+        )
+    )
+    assert t5 == {0: None}
+    assert policy.choose_targets(_make_snapshot(6, (car_idle_4,))) == {0: None}
+
+    # Tick 7 (7 - 4 == 3): cooldown elapsed -> departs toward Floor 10.
+    assert policy.choose_targets(_make_snapshot(7, (car_idle_4,))) == {0: 10}
 
 
 def test_adaptive_midflight_deadband_preserves_small_target_jitter_and_stops_when_near_new_target() -> None:
