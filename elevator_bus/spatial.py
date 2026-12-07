@@ -39,19 +39,25 @@ def _validate_load_factor(value: Any) -> float:
 
 def _validate_floor_weights(
     floor_weights: Mapping[int, float] | None,
-    num_floors: int,
-) -> list[float]:
-    """Return 1-indexed floor weights list of length `num_floors + 1` (index 0 unused)."""
-    weights = [0.0] + [1.0] * num_floors
+    *,
+    max_floor: int | None = None,
+) -> dict[int, float] | None:
     if floor_weights is None:
-        return weights
+        return None
     if not isinstance(floor_weights, Mapping):
         raise ValueError(
             f"floor_weights must be a mapping of floor -> weight, got {type(floor_weights).__name__}"
         )
+    validated: dict[int, float] = {}
     for floor, weight in floor_weights.items():
-        if not isinstance(floor, int) or isinstance(floor, bool) or floor < 1 or floor > num_floors:
-            raise ValueError(f"floor_weights floor {floor!r} out of range 1..{num_floors}")
+        if (
+            not isinstance(floor, int)
+            or isinstance(floor, bool)
+            or floor < 1
+            or (max_floor is not None and floor > max_floor)
+        ):
+            bound = f"out of range 1..{max_floor}" if max_floor is not None else "must be an integer >= 1"
+            raise ValueError(f"floor_weights floor {floor!r} {bound}")
         if (
             not isinstance(weight, (int, float))
             or isinstance(weight, bool)
@@ -61,8 +67,8 @@ def _validate_floor_weights(
             raise ValueError(
                 f"floor_weights[{floor}]={weight!r} must be a finite non-negative number"
             )
-        weights[floor] = float(weight)
-    return weights
+        validated[floor] = float(weight)
+    return validated
 
 
 def _up_peak_rtt(
@@ -149,7 +155,11 @@ def compute_balanced_bands(
             for idx, c in enumerate(cars_list)
         )
 
-    weights = _validate_floor_weights(floor_weights, num_floors)
+    validated_weights = _validate_floor_weights(floor_weights, max_floor=num_floors)
+    weights = [0.0] + [1.0] * num_floors
+    if validated_weights is not None:
+        for fl, w in validated_weights.items():
+            weights[fl] = w
     prefix_demand = [0.0] * (num_floors + 1)
     for fl in range(2, num_floors + 1):
         prefix_demand[fl] = prefix_demand[fl - 1] + weights[fl]
@@ -351,32 +361,10 @@ class ZoneBasedDispatcher(Dispatcher):
                 parsed.append(frozenset(floors))
             validated_zones = tuple(parsed)
 
-        validated_weights: dict[int, float] | None = None
-        if floor_weights is not None:
-            if not isinstance(floor_weights, Mapping):
-                raise ValueError(
-                    "floor_weights must be a mapping of floor -> weight, "
-                    f"got {type(floor_weights).__name__}"
-                )
-            validated_weights = {}
-            for fl, weight in floor_weights.items():
-                if not isinstance(fl, int) or isinstance(fl, bool) or fl < 1:
-                    raise ValueError(f"floor_weights floor {fl!r} must be an integer >= 1")
-                if (
-                    not isinstance(weight, (int, float))
-                    or isinstance(weight, bool)
-                    or not math.isfinite(weight)
-                    or weight < 0.0
-                ):
-                    raise ValueError(
-                        f"floor_weights[{fl}]={weight!r} must be a finite non-negative number"
-                    )
-                validated_weights[fl] = float(weight)
-
         self._mode = mode
         self._num_zones = num_zones
         self._zones_spec = validated_zones
-        self._floor_weights = validated_weights
+        self._floor_weights = _validate_floor_weights(floor_weights)
         self._car_load_factor = _validate_load_factor(car_load_factor)
 
         self._resolved_zones: tuple[frozenset[int], ...] = ()
