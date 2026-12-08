@@ -39,6 +39,7 @@ from elevator_bus import (
 )
 from elevator_bus.comparison import _plan_comparison_outputs
 from elevator_bus.cost_dispatchers import tune_fair_cost_dispatcher
+from elevator_bus.engine import infer_num_floors
 from elevator_bus.io import write_text
 
 _WORKLOAD_DEFAULT_FLOORS: dict[str, int] = {
@@ -192,7 +193,10 @@ def _add_building_config_args(
     floors_help = (
         f"Number of floors (default: {default_floors})"
         if default_floors is not None
-        else f"Number of floors (default: {defaults.num_floors} for CSV, or workload preset default)"
+        else (
+            f"Number of floors (default: highest floor in the CSV, at least "
+            f"{defaults.num_floors}; or the workload preset default)"
+        )
     )
     parser.add_argument("--floors", type=int, default=default_floors, help=floors_help)
     parser.add_argument(
@@ -555,6 +559,7 @@ def _validate_cli_output_paths(
 def _validate_source_and_resolve_floors(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
+    csv_rows: Sequence[Any] | None,
 ) -> int:
     if args.requests_csv is None and args.workload is None:
         parser.error("provide either a requests_csv path or --workload <regime>")
@@ -564,27 +569,41 @@ def _validate_source_and_resolve_floors(
         args.seed is not None or args.num_requests is not None or args.duration is not None
     ):
         parser.error("--seed, --num-requests, and --duration require --workload")
-    default_floors = (
-        _WORKLOAD_DEFAULT_FLOORS.get(args.workload, SimulationConfig().num_floors)
-        if args.workload is not None
-        else SimulationConfig().num_floors
-    )
-    return default_floors if args.floors is None else args.floors
+    if args.floors is not None:
+        return args.floors
+    default_floors = SimulationConfig().num_floors
+    if csv_rows is None:
+        return _WORKLOAD_DEFAULT_FLOORS.get(args.workload, default_floors)
+    inferred = infer_num_floors(csv_rows, minimum=default_floors)
+    if inferred > default_floors:
+        print(
+            f"note: --floors not given; using {inferred} floors "
+            f"(highest floor in {args.requests_csv})",
+            file=sys.stderr,
+        )
+    return inferred
 
 
-def _load_cli_requests(
+def _load_csv_rows(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+) -> list[Any] | None:
+    """Read the requests CSV, or return None when the run uses --workload."""
+    if args.requests_csv is None or args.workload is not None:
+        return None
+    try:
+        return load_requests_csv(args.requests_csv)
+    except OSError as exc:
+        parser.error(f"cannot read {args.requests_csv}: {exc.strerror}")
+    except (UnicodeDecodeError, csv.Error) as exc:
+        parser.error(f"cannot read {args.requests_csv}: {exc}")
+
+
+def _generate_cli_workload(
     args: argparse.Namespace,
     config: SimulationConfig,
     parser: argparse.ArgumentParser,
 ) -> list[Any]:
-    if args.requests_csv is not None:
-        try:
-            return load_requests_csv(args.requests_csv)
-        except OSError as exc:
-            parser.error(f"cannot read {args.requests_csv}: {exc.strerror}")
-        except (UnicodeDecodeError, csv.Error) as exc:
-            parser.error(f"cannot read {args.requests_csv}: {exc}")
-
     workload_kwargs: dict[str, Any] = {
         "num_floors": config.num_floors,
         "seed": 0 if args.seed is None else args.seed,
@@ -604,7 +623,8 @@ def _load_cli_requests(
 def _run_single_cli(argv: Sequence[str]) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    num_floors = _validate_source_and_resolve_floors(args, parser)
+    csv_rows = _load_csv_rows(args, parser)
+    num_floors = _validate_source_and_resolve_floors(args, parser, csv_rows)
     if args.banking_mode is None and args.num_banks is not None:
         parser.error("--num-banks requires --banking-mode")
     if args.served_floors is not None and args.banking_mode is not None:
@@ -652,7 +672,7 @@ def _run_single_cli(argv: Sequence[str]) -> int:
         single_outputs.append(("viewer output", args.viewer_out))
     _validate_cli_output_paths(single_outputs, input_path=args.requests_csv, parser=parser)
 
-    rows = _load_cli_requests(args, config, parser)
+    rows = csv_rows if csv_rows is not None else _generate_cli_workload(args, config, parser)
 
     log = simulate(
         rows,
@@ -676,7 +696,8 @@ def _run_single_cli(argv: Sequence[str]) -> int:
 def _run_compare_cli(argv: Sequence[str]) -> int:
     parser = build_compare_parser()
     args = parser.parse_args(argv)
-    num_floors = _validate_source_and_resolve_floors(args, parser)
+    csv_rows = _load_csv_rows(args, parser)
+    num_floors = _validate_source_and_resolve_floors(args, parser, csv_rows)
     if args.served_floors is not None and args.banking_modes is not None:
         parser.error("cannot combine --served-floors with --banking-modes")
     if args.compare_pair is not None and args.viewer_out is None:
@@ -692,7 +713,9 @@ def _run_compare_cli(argv: Sequence[str]) -> int:
     if banking_modes == ["all"]:
         banking_modes = BANKING_MODES
 
-    requests = _load_cli_requests(args, config, parser)
+    requests = (
+        csv_rows if csv_rows is not None else _generate_cli_workload(args, config, parser)
+    )
 
     try:
         result = run_comparison(
