@@ -434,7 +434,11 @@ def _paths_alias(a: Path, b: Path) -> bool:
     """Return True if `a` and `b` refer to the same filesystem path."""
     ra = a.resolve()
     rb = b.resolve()
-    return ra == rb or (ra.exists() and rb.exists() and ra.samefile(rb))
+    return (
+        ra == rb
+        or (ra.parent == rb.parent and ra.name.lower() == rb.name.lower())
+        or (ra.exists() and rb.exists() and ra.samefile(rb))
+    )
 
 
 def _validate_cli_output_paths(
