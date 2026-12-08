@@ -233,21 +233,21 @@
     return texture;
   }
 
-  function computeDoorOpenAmount(dCode, isStationary, e, t0, u, phaseRuns) {
+  function computeDoorOpenAmount(dCode, isStationary, e, slot0, u, phaseRuns) {
     if (dCode === DOOR_CODES.ALIGHTING || dCode === DOOR_CODES.BOARDING) {
       return 1.0;
     }
     if (dCode === DOOR_CODES.OPENING) {
-      const start = phaseRuns.phaseStart[e][t0];
-      const len = Math.max(1, phaseRuns.phaseLen[e][t0]);
+      const start = phaseRuns.phaseStart[e][slot0];
+      const len = Math.max(1, phaseRuns.phaseLen[e][slot0]);
       return Math.max(0, Math.min(1, (u - start) / len));
     }
     if (dCode === DOOR_CODES.CLOSING) {
-      const start = phaseRuns.phaseStart[e][t0];
-      const len = Math.max(1, phaseRuns.phaseLen[e][t0]);
+      const start = phaseRuns.phaseStart[e][slot0];
+      const len = Math.max(1, phaseRuns.phaseLen[e][slot0]);
       return Math.max(0, Math.min(1, 1.0 - (u - start) / len));
     }
-    if (isStationary && phaseRuns.zeroDwellFlash[e][t0]) {
+    if (isStationary && phaseRuns.zeroDwellFlash[e][slot0]) {
       return 0.75;
     }
     return 0.0;
@@ -271,21 +271,13 @@
     const numFloors = run.numFloors;
     const numElevators = run.numElevators;
     const capacity = run.capacity;
-    const maxTick = run.maxTick;
+    const initMaxTick = run.maxTick;
     const floorHeight = bLayout.floor_height;
     const buildingH = numFloors * floorHeight;
     const banks = run.banks;
     const shafts = run.shafts;
     const numBanks = run.numBanks;
     const isSmallBuilding = run.isSmallBuilding;
-
-    const floorArr = run.floorArr;
-    const loadArr = run.loadArr;
-    const doorArr = run.doorArr;
-    const dirArr = run.dirArr;
-    const nextStopFloor = run.nextStopFloor;
-    const passengers = run.passengers;
-    const phaseRuns = run.phaseRuns;
     const isExpressCar = run.isExpressCar;
 
     const rootGroup = new THREE.Group();
@@ -459,13 +451,13 @@
     if (runTag && runAccent) {
       const sub = `${numFloors}F · ${numElevators} cars · cap ${capacity}`;
       runHeaderActiveTex = makeRunHeaderTexture(runTag, runLabel || `Run ${runTag}`, sub, runAccent, null);
-      if (maxTick < globalMaxTick) {
+      if (!run.isLive && initMaxTick < globalMaxTick) {
         runHeaderDoneTex = makeRunHeaderTexture(
           runTag,
           runLabel || `Run ${runTag}`,
           sub,
           runAccent,
-          `✓ Done @ t${maxTick}`
+          `✓ Done @ t${initMaxTick}`
         );
       }
       runHeaderSprite = new THREE.Sprite(
@@ -595,8 +587,16 @@
     heatbarMesh.frustumCulled = false;
     rootGroup.add(heatbarMesh);
 
-    // 8) INSTANCED 3D PASSENGERS (body + head)
-    const maxPax = Math.max(1, passengers.length);
+    // 8) INSTANCED 3D PASSENGERS (body + head) — pre-allocated pool for constant draw calls
+    const defaultLiveCap = Math.min(2048, Math.max(256, numElevators * capacity * 8));
+    const maxPax = Math.max(
+      1,
+      opts.paxCapacity != null
+        ? opts.paxCapacity
+        : run.isLive
+        ? Math.max(defaultLiveCap, run.passengers.length)
+        : run.passengers.length
+    );
     const paxBodyMesh = new THREE.InstancedMesh(
       new THREE.CylinderGeometry(0.14, 0.19, 0.7, 7),
       new THREE.MeshBasicMaterial({ color: 0xffffff }),
@@ -902,6 +902,7 @@
       passenger,
       status
     ) {
+      if (idx >= maxPax) return false;
       scratchObj.position.set(x, bodyY, z);
       scratchObj.rotation.set(0, 0, 0);
       scratchObj.scale.set(sx, sy, sz);
@@ -918,6 +919,7 @@
       paxInstancePos[idx * 3] = x;
       paxInstancePos[idx * 3 + 1] = bodyY;
       paxInstancePos[idx * 3 + 2] = z;
+      return true;
     }
 
     function findHotspotQueue() {
@@ -955,13 +957,25 @@
       const onSelectedCarText = frameOpts.onSelectedCarText;
       const onCarTickUi = frameOpts.onCarTickUi;
 
-      const clampedU = Math.max(0, Math.min(maxTick, u));
-      const isClamped = u > maxTick + 1e-4;
-      const t0 = Math.min(maxTick, Math.floor(clampedU));
-      const t1 = Math.min(maxTick, t0 + 1);
+      const curMaxTick = run.maxTick;
+      const tickOffset = run.tickOffset || 0;
+      const floorArr = run.floorArr;
+      const loadArr = run.loadArr;
+      const doorArr = run.doorArr;
+      const dirArr = run.dirArr;
+      const nextStopFloor = run.nextStopFloor;
+      const passengers = run.passengers;
+      const phaseRuns = run.phaseRuns;
+
+      const clampedU = Math.max(tickOffset, Math.min(curMaxTick, u));
+      const isClamped = !run.isLive && u > curMaxTick + 1e-4;
+      const t0 = Math.min(curMaxTick, Math.floor(clampedU));
+      const t1 = Math.min(curMaxTick, t0 + 1);
+      const slot0 = Math.max(0, Math.min(Math.max(0, run.numTicks - 1), t0 - tickOffset));
+      const slot1 = Math.max(0, Math.min(Math.max(0, run.numTicks - 1), t1 - tickOffset));
       const alpha = clampedU - t0;
-      const base0 = t0 * numElevators;
-      const base1 = t1 * numElevators;
+      const base0 = slot0 * numElevators;
+      const base1 = slot1 * numElevators;
       const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.008);
 
       updateArchitecture(m, isolatedBank, cutawayMode);
@@ -1026,7 +1040,7 @@
 
         // Smooth sliding doors
         const isStationary = f0 === f1;
-        const openAmt = computeDoorOpenAmount(dCode, isStationary, e, t0, clampedU, phaseRuns);
+        const openAmt = computeDoorOpenAmount(dCode, isStationary, e, slot0, clampedU, phaseRuns);
         const doorScaleX = Math.max(0.24, 1 - openAmt * 0.76);
         const doorCenterX = doorW * (1 - doorScaleX * 0.5);
         const doorZ = sPos.z + sPos.facing * (carD * 0.5 + 0.05);
@@ -1044,7 +1058,7 @@
         rightDoorMesh.setColorAt(e, scratchColor2);
 
         // Door-phase roof beacon + threshold glow strip
-        const hasZeroDwell = phaseRuns.zeroDwellFlash[e][t0] === 1 && (isStationary || alpha < 0.25);
+        const hasZeroDwell = phaseRuns.zeroDwellFlash[e][slot0] === 1 && (isStationary || alpha < 0.25);
         const stateHex = dimmed
           ? 0x131c2e
           : hasZeroDwell
@@ -1240,20 +1254,25 @@
               const wz =
                 sPos.z + sPos.facing * (bLayout.shaft_depth * 0.5 + 0.55 + sinceAlight * 0.8);
               const wy = (p.dest - 1) * floorHeight;
-              uploadPassengerInstance(
-                activeIdx++,
-                wx,
-                wy + 0.35 * fade,
-                wy + 0.86 * fade,
-                wz,
-                fade,
-                fade,
-                fade,
-                ALIGHT_MINT,
-                ALIGHT_MINT,
-                p,
-                "alighting"
-              );
+              if (
+                activeIdx < maxPax &&
+                uploadPassengerInstance(
+                  activeIdx,
+                  wx,
+                  wy + 0.35 * fade,
+                  wy + 0.86 * fade,
+                  wz,
+                  fade,
+                  fade,
+                  fade,
+                  ALIGHT_MINT,
+                  ALIGHT_MINT,
+                  p,
+                  "alighting"
+                )
+              ) {
+                activeIdx++;
+              }
             }
           }
           continue;
@@ -1311,23 +1330,28 @@
                 headColorTmp.copy(scratchColor).lerp(ONBOARD_TINT, 0.25);
               }
 
-              uploadPassengerInstance(
-                activeIdx++,
-                wx,
-                wy + 0.36,
-                wy + 0.88,
-                wz,
-                1,
-                1,
-                1,
-                scratchColor,
-                headColorTmp,
-                p,
-                "waiting"
-              );
+              if (
+                activeIdx < maxPax &&
+                uploadPassengerInstance(
+                  activeIdx,
+                  wx,
+                  wy + 0.36,
+                  wy + 0.88,
+                  wz,
+                  1,
+                  1,
+                  1,
+                  scratchColor,
+                  headColorTmp,
+                  p,
+                  "waiting"
+                )
+              ) {
+                activeIdx++;
+              }
 
               // Subtle UP/DOWN direction micro-pip floating above waiting passenger
-              if (destMode !== "off" && p.dest !== p.source) {
+              if (destMode !== "off" && p.dest !== p.source && paxDirIdx < maxPax) {
                 scratchObj.position.set(wx, wy + 1.18, wz);
                 scratchObj.rotation.set(p.dest < p.source ? Math.PI : 0, 0, 0);
                 scratchObj.scale.set(1, 1, 1);
@@ -1360,20 +1384,25 @@
               scratchColor.copy(baseCol).lerp(ONBOARD_TINT, 0.2);
               headColorTmp.copy(ONBOARD_TINT);
 
-              uploadPassengerInstance(
-                activeIdx++,
-                sPos.x + lx,
-                wy + 0.34,
-                wy + 0.82,
-                sPos.z + lz,
-                0.86,
-                0.88,
-                0.86,
-                scratchColor,
-                headColorTmp,
-                p,
-                "riding"
-              );
+              if (
+                activeIdx < maxPax &&
+                uploadPassengerInstance(
+                  activeIdx,
+                  sPos.x + lx,
+                  wy + 0.34,
+                  wy + 0.82,
+                  sPos.z + lz,
+                  0.86,
+                  0.88,
+                  0.86,
+                  scratchColor,
+                  headColorTmp,
+                  p,
+                  "riding"
+                )
+              ) {
+                activeIdx++;
+              }
             }
           }
         }
@@ -1485,12 +1514,55 @@
       };
     }
 
+    function dispose() {
+      const geometries = new Set();
+      const materials = new Set();
+      const textures = new Set();
+
+      if (runHeaderActiveTex) textures.add(runHeaderActiveTex);
+      if (runHeaderDoneTex) textures.add(runHeaderDoneTex);
+
+      rootGroup.traverse((obj) => {
+        if (obj.geometry) geometries.add(obj.geometry);
+        if (obj.material) {
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (let i = 0; i < mats.length; i++) {
+            const mat = mats[i];
+            if (!mat) continue;
+            materials.add(mat);
+            if (mat.map) textures.add(mat.map);
+          }
+        }
+        if (obj.isInstancedMesh && typeof obj.dispose === "function") {
+          obj.dispose();
+        }
+      });
+
+      for (const tex of textures) {
+        if (typeof tex.dispose === "function") tex.dispose();
+      }
+      for (const mat of materials) {
+        if (typeof mat.dispose === "function") mat.dispose();
+      }
+      for (const geo of geometries) {
+        if (typeof geo.dispose === "function") geo.dispose();
+      }
+
+      if (scene && typeof scene.remove === "function") {
+        scene.remove(rootGroup);
+      }
+      if (typeof rootGroup.clear === "function") {
+        rootGroup.clear();
+      }
+    }
+
     return {
       run,
       rootGroup,
       carBodyMesh,
       paxBodyMesh,
       paxHeadMesh,
+      paxCapacity: maxPax,
       getPaxRef: (idx) => (idx >= 0 && idx < paxBodyMesh.count ? paxInstanceRefs[idx] : null),
       selRing,
       floorWaitCount,
@@ -1504,7 +1576,200 @@
       updateArchitecture,
       updateAtTick,
       findHotspotQueue,
+      dispose,
     };
+  }
+
+  function parseFairnessFromName(name) {
+    if (!name || typeof name !== "string") return { w: null, a: null };
+    const m = name.match(/\(([^)]+)\)/);
+    if (!m) return { w: null, a: null };
+    const inner = m[1];
+    const wm = inner.match(/(?:^|[,;\s])(?:w|λ)\s*=\s*([0-9.eE+-]+)/);
+    const am = inner.match(/(?:^|[,;\s])(?:a|α)\s*=\s*([0-9.eE+-]+)/);
+    return {
+      w: wm ? Number(wm[1]) : null,
+      a: am ? Number(am[1]) : null,
+    };
+  }
+
+  function formatCompactNumber(val) {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return "";
+    const num = Number(val);
+    return Number.isInteger(num) ? String(num) : String(parseFloat(num.toFixed(4)));
+  }
+
+  function formatFairnessParams(meta, dispatcherName) {
+    const parsed = parseFairnessFromName(dispatcherName);
+    const w = meta && meta.fairness_weight != null ? meta.fairness_weight : parsed.w;
+    const a = meta && meta.fairness_exponent != null ? meta.fairness_exponent : parsed.a;
+    const parts = [];
+    if (w != null && Number.isFinite(Number(w))) parts.push(`λ=${formatCompactNumber(w)}`);
+    if (a != null && Number.isFinite(Number(a))) parts.push(`α=${formatCompactNumber(a)}`);
+    return parts.join(", ");
+  }
+
+  function formatDispatcherDisplay(run, meta) {
+    const raw = run.dispatcher || "unknown";
+    const fairStr = formatFairnessParams(meta, raw);
+    if (!fairStr) return raw;
+    const base = raw.replace(/\s*\([^)]*(?:w|λ|a|α)=[^)]*\)\s*$/, "").trim() || raw;
+    return `${base} (${fairStr})`;
+  }
+
+  function inferBankingMode(run, meta) {
+    if (meta && meta.banking_mode) return String(meta.banking_mode);
+    const banks = run.buildingLayout && Array.isArray(run.buildingLayout.banks)
+      ? run.buildingLayout.banks
+      : [];
+    if (banks.length === 1 && !banks[0].is_express) return "unbanded";
+    if (banks.length === 1) return "express (1 bank)";
+    if (banks.length > 1) return `express (${banks.length} banks)`;
+    return "unbanded";
+  }
+
+  function formatDwellConfig(cfg) {
+    if (!cfg) return "—";
+    return `${cfg.door_open_ticks}/${cfg.transfer_ticks_per_passenger}/${cfg.door_close_ticks}t`;
+  }
+
+  function summarizeRejectedRows(rows) {
+    const list = Array.isArray(rows) ? rows : [];
+    if (list.length === 0) return { count: 0, tooltip: "" };
+    const counts = new Map();
+    for (let i = 0; i < list.length; i++) {
+      const reason = (list[i] && list[i].reason ? String(list[i].reason) : "invalid row").trim();
+      counts.set(reason, (counts.get(reason) || 0) + 1);
+    }
+    const sorted = Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    const lines = [`${list.length} rejected ${list.length === 1 ? "row" : "rows"}:`];
+    for (let i = 0; i < sorted.length && i < 8; i++) {
+      lines.push(`• ${sorted[i][1]}× ${sorted[i][0]}`);
+    }
+    if (sorted.length > 8) {
+      lines.push(`• +${sorted.length - 8} more reason(s)`);
+    }
+    return { count: list.length, tooltip: lines.join("\n") };
+  }
+
+  function synthesizeFallbackLayoutFromConfig(config) {
+    const numElevators = Math.max(1, config.num_elevators || 1);
+    const numFloors = Math.max(2, config.num_floors || 2);
+    const fh = 2.3;
+    const sw = 2.1;
+    const sd = 1.95;
+    const gap = 0.6;
+    const cd = 4.5;
+    const pitch = sw + gap;
+    const shafts = [];
+    for (let e = 0; e < numElevators; e++) {
+      const x = (e - (numElevators - 1) * 0.5) * pitch;
+      shafts.push({
+        elevator_id: e,
+        bank: 0,
+        slot_in_bank: e,
+        x,
+        z: -(cd * 0.25 + sd * 0.5),
+        facing: 1,
+        width: sw,
+        depth: sd,
+      });
+    }
+    const halfSpan = ((numElevators - 1) * pitch + sw) * 0.5 + 2.0;
+    const bounds = {
+      min_x: -halfSpan,
+      max_x: halfSpan,
+      min_y: 0,
+      max_y: numFloors * fh,
+      min_z: -(cd * 0.25 + sd + 0.8),
+      max_z: cd * 0.75 + 0.8,
+    };
+    return {
+      num_elevators: numElevators,
+      num_floors: numFloors,
+      num_banks: 1,
+      floor_height: fh,
+      shaft_width: sw,
+      shaft_depth: sd,
+      shaft_gap: gap,
+      corridor_depth: cd,
+      shafts,
+      bounds,
+    };
+  }
+
+  function normalizeSingleEntry(raw, isLive) {
+    let eventLog = raw.event_log;
+    if (!eventLog && raw.config) {
+      eventLog = {
+        config: raw.config,
+        dispatcher: raw.dispatcher || raw.dispatcher_name || "unknown",
+        idle_policy: raw.idle_policy || raw.idle_policy_name || "stay",
+        ticks: Array.isArray(raw.ticks) ? raw.ticks : [],
+        events: Array.isArray(raw.events) ? raw.events : [],
+        rejected: Array.isArray(raw.rejected) ? raw.rejected : [],
+      };
+    }
+    if (!eventLog || !eventLog.config) {
+      throw new Error("Viewer payload missing event_log/config");
+    }
+    const legacyLayout =
+      raw.layout || (!raw.building_layout ? synthesizeFallbackLayoutFromConfig(eventLog.config) : null);
+    const meta = raw.meta && typeof raw.meta === "object" ? { ...raw.meta } : {};
+    if (raw.banking_mode != null && meta.banking_mode == null) meta.banking_mode = raw.banking_mode;
+    if (raw.fairness_weight != null && meta.fairness_weight == null) {
+      meta.fairness_weight = raw.fairness_weight;
+    }
+    if (raw.fairness_exponent != null && meta.fairness_exponent == null) {
+      meta.fairness_exponent = raw.fairness_exponent;
+    }
+    return {
+      id: raw.id || "single",
+      label: raw.label || `${eventLog.dispatcher || "unknown"} / ${eventLog.idle_policy || "stay"}`,
+      event_log: eventLog,
+      building_layout: raw.building_layout || null,
+      layout: legacyLayout,
+      meta,
+      isLive: Boolean(isLive),
+    };
+  }
+
+  function mkEl(tag, attrs, children) {
+    const el = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === undefined || v === null) continue;
+        if (k === "className") el.className = v;
+        else if (k === "textContent") el.textContent = v;
+        else if (k === "dataset") {
+          for (const [dk, dv] of Object.entries(v)) el.dataset[dk] = dv;
+        } else if (k === "style" && typeof v === "object") {
+          Object.assign(el.style, v);
+        } else {
+          el.setAttribute(k, String(v));
+        }
+      }
+    }
+    if (children) {
+      for (let i = 0; i < children.length; i++) {
+        const c = children[i];
+        if (c == null) continue;
+        el.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+      }
+    }
+    return el;
+  }
+
+  function boundsApproximatelyEqual(a, b) {
+    if (!a || !b) return false;
+    return (
+      Math.abs(a.min_x - b.min_x) < 1e-2 &&
+      Math.abs(a.max_x - b.max_x) < 1e-2 &&
+      Math.abs(a.min_y - b.min_y) < 1e-2 &&
+      Math.abs(a.max_y - b.max_y) < 1e-2 &&
+      Math.abs(a.min_z - b.min_z) < 1e-2 &&
+      Math.abs(a.max_z - b.max_z) < 1e-2
+    );
   }
 
   function initViewer() {
@@ -1512,74 +1777,46 @@
     if (!payloadEl) {
       throw new Error("Missing embedded #elevator-bus-data payload");
     }
-    const payload = JSON.parse(payloadEl.textContent);
-    const isComparison = payload.mode === "comparison";
-
-    const runs = isComparison
-      ? payload.runs.map((r) => EA.prepareRunData(r.event_log, r.building_layout, r.layout))
-      : [EA.prepareRunData(payload.event_log, payload.building_layout, payload.layout)];
-    const runLabels = isComparison ? payload.runs.map((r) => r.label) : [null];
-    const maxTick = isComparison
-      ? payload.max_tick != null
-        ? payload.max_tick
-        : Math.max(runs[0].maxTick, runs[1].maxTick)
-      : runs[0].maxTick;
-
-    const primaryRun = runs[0];
-    const maxFloors = isComparison ? Math.max(runs[0].numFloors, runs[1].numFloors) : primaryRun.numFloors;
-    const primaryFloorHeight = primaryRun.buildingLayout.floor_height;
-    const maxBuildingH = isComparison
-      ? Math.max(
-          runs[0].numFloors * runs[0].buildingLayout.floor_height,
-          runs[1].numFloors * runs[1].buildingLayout.floor_height
-        )
-      : primaryRun.numFloors * primaryFloorHeight;
-    const canMorph = runs.some((r) => r.numElevators > 4 || r.numBanks > 1);
+    const initialPayload = JSON.parse(payloadEl.textContent);
 
     const appEl = document.getElementById("app");
     const brandModeTag = document.getElementById("brand-mode-tag");
+    const viewport = document.getElementById("viewport");
+    const floorHeatCanvas = document.getElementById("floor-heat-canvas");
+    const floorHoverTip = document.getElementById("floor-hover-tip");
+    const selCarPill = document.getElementById("selected-car-pill");
+    const selCarText = document.getElementById("selected-car-text");
+    const selCarStops = document.getElementById("selected-car-stops");
+    const paxHoverTip = document.getElementById("pax-hover-tip");
+    const btnFollowCar = document.getElementById("btn-follow-car");
+    const btnClearCar = document.getElementById("btn-clear-car");
+    const btnDestMode = document.getElementById("btn-dest-mode");
+    const btnMorph = document.getElementById("btn-morph");
+    const btnToggleOrtho = document.getElementById("btn-toggle-ortho");
+    const btnCutaway = document.getElementById("btn-cutaway");
+    const btnToggleControls = document.getElementById("btn-toggle-controls");
+    const viewTabBtns = Array.from(document.querySelectorAll("#view-switcher .view-tab"));
+    const btnAddPin = document.getElementById("btn-add-pin");
+    const customPinsEl = document.getElementById("custom-pins");
+    const btnPlay = document.getElementById("btn-play");
+    const btnStepBack = document.getElementById("btn-step-back");
+    const btnStepFwd = document.getElementById("btn-step-fwd");
+    const scrubber = document.getElementById("scrubber");
+    const speedSelect = document.getElementById("speed-select");
+    const tickReadout = document.getElementById("tick-readout");
+    const countWaiting = document.getElementById("count-waiting");
+    const countOnboard = document.getElementById("count-onboard");
+    const countDelivered = document.getElementById("count-delivered");
+    const fpsChip = document.getElementById("fps-chip");
+    const btnToggleLegend = document.getElementById("btn-toggle-legend");
+    const legendBody = document.getElementById("legend-body");
 
     const setText = (id, text) => {
       const el = document.getElementById(id);
       if (el) el.textContent = text;
     };
 
-    // Populate topbar metadata safely via textContent
-    if (isComparison) {
-      const rA = runs[0];
-      const rB = runs[1];
-      setText("meta-run-a", runLabels[0]);
-      setText("meta-run-b", runLabels[1]);
-      const metaRunAEl = document.getElementById("meta-run-a");
-      if (metaRunAEl) metaRunAEl.title = runLabels[0];
-      const metaRunBEl = document.getElementById("meta-run-b");
-      if (metaRunBEl) metaRunBEl.title = runLabels[1];
-      const sameBuilding =
-        rA.numFloors === rB.numFloors &&
-        rA.numElevators === rB.numElevators &&
-        rA.capacity === rB.capacity;
-      setText(
-        "meta-building",
-        sameBuilding
-          ? `${rA.numFloors}F · ${rA.numElevators} cars · cap ${rA.capacity}`
-          : `${rA.numFloors}F/${rA.numElevators}c vs ${rB.numFloors}F/${rB.numElevators}c`
-      );
-    } else {
-      const cfg = primaryRun.config;
-      setText("meta-dispatcher", primaryRun.dispatcher);
-      setText("meta-idle", primaryRun.idlePolicy);
-      setText(
-        "meta-building",
-        `${primaryRun.numFloors}F · ${primaryRun.numElevators} cars · cap ${primaryRun.capacity}`
-      );
-      setText(
-        "meta-dwell",
-        `${cfg.door_open_ticks}/${cfg.transfer_ticks_per_passenger}/${cfg.door_close_ticks}t`
-      );
-    }
-
-    // Initialize WebGLRenderer with lightweight performance plumbing (graceful 2D fallback if unavailable)
-    const viewport = document.getElementById("viewport");
+    // Initialize WebGLRenderer once per page lifetime (graceful 2D fallback if unavailable)
     let renderer = null;
     try {
       renderer = new THREE.WebGLRenderer({
@@ -1588,10 +1825,13 @@
         powerPreference: "high-performance",
       });
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      renderer.setSize(Math.max(1, viewport.clientWidth), Math.max(1, viewport.clientHeight));
+      renderer.setSize(
+        Math.max(1, viewport ? viewport.clientWidth : 1),
+        Math.max(1, viewport ? viewport.clientHeight : 1)
+      );
       renderer.shadowMap.enabled = false;
       renderer.outputColorSpace = THREE.SRGBColorSpace;
-      viewport.appendChild(renderer.domElement);
+      if (viewport) viewport.appendChild(renderer.domElement);
     } catch (err) {
       renderer = null;
       const fb = document.getElementById("webgl-fallback");
@@ -1614,86 +1854,18 @@
     rimLight.position.set(-1.3, 0.7, -1.1);
     scene.add(rimLight);
 
-    // Build 1 (single) or 2 (comparison) 100%-instanced building scene instances
-    let buildings;
-    if (isComparison) {
-      const bA = runs[0].buildingLayout;
-      const bB = runs[1].buildingLayout;
-      const wCoreA = bA.core_bounds.max_x - bA.core_bounds.min_x;
-      const wCoreB = bB.core_bounds.max_x - bB.core_bounds.min_x;
-      const gapCore = Math.max(7.5, Math.max(wCoreA, wCoreB) * 0.24);
-      const totalCoreW = wCoreA + gapCore + wCoreB;
-      const offsetXCoreA = -totalCoreW * 0.5 - bA.core_bounds.min_x;
-      const offsetXCoreB = -totalCoreW * 0.5 + wCoreA + gapCore - bB.core_bounds.min_x;
-
-      const wFlatA = bA.flat_bounds.max_x - bA.flat_bounds.min_x;
-      const wFlatB = bB.flat_bounds.max_x - bB.flat_bounds.min_x;
-      const gapFlat = Math.max(7.5, Math.max(wFlatA, wFlatB) * 0.24);
-      const totalFlatW = wFlatA + gapFlat + wFlatB;
-      const offsetXFlatA = -totalFlatW * 0.5 - bA.flat_bounds.min_x;
-      const offsetXFlatB = -totalFlatW * 0.5 + wFlatA + gapFlat - bB.flat_bounds.min_x;
-
-      buildings = [
-        createBuildingSceneInstance(scene, runs[0], {
-          offsetXFlat: offsetXFlatA,
-          offsetXCore: offsetXCoreA,
-          runTag: "A",
-          runLabel: runLabels[0],
-          runAccent: EA.RUN_A_HEX,
-          globalMaxTick: maxTick,
-        }),
-        createBuildingSceneInstance(scene, runs[1], {
-          offsetXFlat: offsetXFlatB,
-          offsetXCore: offsetXCoreB,
-          runTag: "B",
-          runLabel: runLabels[1],
-          runAccent: EA.RUN_B_HEX,
-          globalMaxTick: maxTick,
-        }),
-      ];
-    } else {
-      buildings = [
-        createBuildingSceneInstance(scene, runs[0], {
-          offsetXFlat: 0,
-          offsetXCore: 0,
-          globalMaxTick: maxTick,
-        }),
-      ];
-    }
-
-    function unionBounds(a, b) {
-      return {
-        min_x: Math.min(a.min_x, b.min_x),
-        max_x: Math.max(a.max_x, b.max_x),
-        min_y: Math.min(a.min_y, b.min_y),
-        max_y: Math.max(a.max_y, b.max_y),
-        min_z: Math.min(a.min_z, b.min_z),
-        max_z: Math.max(a.max_z, b.max_z),
-      };
-    }
-
-    const fullFlatBounds = isComparison
-      ? unionBounds(buildings[0].getWorldBounds(-1, 0), buildings[1].getWorldBounds(-1, 0))
-      : buildings[0].getWorldBounds(-1, 0);
-    const fullCoreBounds = isComparison
-      ? unionBounds(buildings[0].getWorldBounds(-1, 1), buildings[1].getWorldBounds(-1, 1))
-      : buildings[0].getWorldBounds(-1, 1);
-
-    const initAspect = Math.max(0.25, viewport.clientWidth / Math.max(1, viewport.clientHeight));
-    const maxSpan = Math.max(
-      maxBuildingH,
-      fullFlatBounds.max_x - fullFlatBounds.min_x,
-      fullCoreBounds.max_x - fullCoreBounds.min_x
+    const initAspect = Math.max(
+      0.25,
+      (viewport ? viewport.clientWidth : 800) / Math.max(1, viewport ? viewport.clientHeight : 600)
     );
-
-    const perspCam = new THREE.PerspectiveCamera(40, initAspect, 0.15, Math.max(2500, maxSpan * 18));
+    const perspCam = new THREE.PerspectiveCamera(40, initAspect, 0.15, 2500);
     const orthoCam = new THREE.OrthographicCamera(
       -50 * initAspect,
       50 * initAspect,
       50,
       -50,
-      -Math.max(1500, maxSpan * 8),
-      Math.max(2500, maxSpan * 18)
+      -1500,
+      2500
     );
     let activeCam = perspCam;
 
@@ -1708,6 +1880,7 @@
           mouseButtons: {},
           addEventListener: () => {},
           update: () => {},
+          dispose: () => {},
         };
     controls.enableDamping = true;
     controls.dampingFactor = 0.09;
@@ -1718,10 +1891,45 @@
       : "dashboard";
     if (appEl) appEl.dataset.viewMode = initialMode;
 
+    // Mutable session state replaced cleanly on loadPayload / resetLive / setComparisonPair
+    let isComparison = false;
+    let runs = [];
+    let runLabels = [];
+    let runMetas = [];
+    let allComparisonRuns = [];
+    let activePairIds = [];
+    let maxTick = 0;
+    let windowStartTick = 0;
+    let maxFloors = 2;
+    let primaryRun = null;
+    let primaryFloorHeight = 2.3;
+    let maxBuildingH = 10;
+    let maxSpan = 50;
+    let canMorph = false;
+    let buildings = [];
+    let fullFlatBounds = null;
+    let fullCoreBounds = null;
+    let analyticsCtrl = null;
+    let bankPillEls = [];
+    let bankCardEls = [];
+    let carChipEls = [];
+    let rosterCells = [];
+    let focusPillEls = [];
+    let cmpRunCards = [];
+    let modeCleanups = [];
+    let hoveredFloor = -1;
+    let rafId = null;
+    let disposed = false;
+
     const state = {
       viewMode: initialMode, // "3d" | "split" | "dashboard"
+      liveMode: false,
+      liveWindowTicks: 300,
+      liveTargetTick: 0,
+      livePace: 4.0,
+      rafActive: false,
       currentTick: 0,
-      playing: maxTick > 0,
+      playing: false,
       speed: 2.0,
       lastTimestamp: null,
       morph: 1.0, // 1.0 = 3D architectural core, 0.0 = flat unfolded elevation wall
@@ -1745,11 +1953,53 @@
       nextPinNum: 1,
     };
 
-    let analyticsCtrl = null;
+    const followVec = new THREE.Vector3();
+    const railScratchCol = new THREE.Color();
 
     controls.addEventListener("start", () => {
       state.cameraFly = null;
     });
+
+    function addModeListener(target, type, handler) {
+      if (!target || typeof target.addEventListener !== "function") return;
+      target.addEventListener(type, handler);
+      modeCleanups.push(() => {
+        if (typeof target.removeEventListener === "function") {
+          target.removeEventListener(type, handler);
+        }
+      });
+    }
+
+    function clearModeListeners() {
+      for (let i = 0; i < modeCleanups.length; i++) modeCleanups[i]();
+      modeCleanups.length = 0;
+    }
+
+    function disposeActiveSceneAndAnalytics() {
+      clearModeListeners();
+      clearHoveredPax();
+      if (analyticsCtrl && typeof analyticsCtrl.dispose === "function") {
+        analyticsCtrl.dispose();
+      }
+      analyticsCtrl = null;
+      for (let i = 0; i < buildings.length; i++) {
+        if (buildings[i] && typeof buildings[i].dispose === "function") {
+          buildings[i].dispose();
+        }
+      }
+      buildings = [];
+    }
+
+    function unionBounds(a, b) {
+      return {
+        min_x: Math.min(a.min_x, b.min_x),
+        max_x: Math.max(a.max_x, b.max_x),
+        min_y: Math.min(a.min_y, b.min_y),
+        max_y: Math.max(a.max_y, b.max_y),
+        min_z: Math.min(a.min_z, b.min_z),
+        max_z: Math.max(a.max_z, b.max_z),
+      };
+    }
 
     function applyMouseScheme() {
       if (state.isOrtho) {
@@ -1768,7 +2018,10 @@
     }
 
     function getActiveBounds(bankId, morphTarget = state.targetMorph, focusRun = state.focusedRun) {
-      if (isComparison) {
+      if (!buildings.length) {
+        return { min_x: -10, max_x: 10, min_y: 0, max_y: 20, min_z: -5, max_z: 5 };
+      }
+      if (isComparison && buildings.length >= 2) {
         if (focusRun === 0 || focusRun === 1) {
           return buildings[focusRun].getWorldBounds(-1, morphTarget);
         }
@@ -1797,15 +2050,19 @@
       const d = Math.max(4, b.max_z - b.min_z);
 
       const refRun =
-        isComparison && (focusRun === 0 || focusRun === 1) ? runs[focusRun] : primaryRun;
-      const fh = refRun.buildingLayout.floor_height;
-      const refNumFloors = isComparison && focusRun < 0 ? maxFloors : refRun.numFloors;
-      const refBuildingH = isComparison && focusRun < 0 ? maxBuildingH : refRun.numFloors * fh;
+        isComparison && (focusRun === 0 || focusRun === 1) && runs[focusRun]
+          ? runs[focusRun]
+          : primaryRun;
+      const fh = refRun ? refRun.buildingLayout.floor_height : 2.3;
+      const refNumFloors = isComparison && focusRun < 0 ? maxFloors : refRun ? refRun.numFloors : 10;
+      const refBuildingH = isComparison && focusRun < 0 ? maxBuildingH : refNumFloors * fh;
 
-      const aspect = Math.max(0.25, viewport.clientWidth / Math.max(1, viewport.clientHeight));
+      const vpW = viewport ? viewport.clientWidth : 800;
+      const vpH = viewport ? viewport.clientHeight : 600;
+      const aspect = Math.max(0.25, vpW / Math.max(1, vpH));
       const useCore = morphTarget > 0.5;
 
-      if (preset === "corridor" && !isComparison) {
+      if (preset === "corridor" && !isComparison && primaryRun) {
         const focusBankIdx = bankId >= 0 ? bankId : 0;
         const bk = primaryRun.banks[focusBankIdx];
         const bb = useCore ? bk.core_bounds : bk.flat_bounds;
@@ -1849,9 +2106,9 @@
         const bottomExtra = isFullHeight ? Math.max(2.5, fh * 1.3) : 1.5;
         const anyLarge = isComparison
           ? focusRun === 0 || focusRun === 1
-            ? !runs[focusRun].isSmallBuilding
+            ? runs[focusRun] && !runs[focusRun].isSmallBuilding
             : runs.some((r) => !r.isSmallBuilding)
-          : !primaryRun.isSmallBuilding;
+          : primaryRun && !primaryRun.isSmallBuilding;
         const baseTop = anyLarge ? 6.5 : 3.2;
         const topExtra = isFullHeight ? baseTop + (isComparison ? 5.2 : 0) : 2.0;
         const leftExtra = bankId < 0 ? (refNumFloors > 25 ? 6.0 : 4.2) : 3.5;
@@ -1865,7 +2122,6 @@
           cx -= (leftExtra - rightExtra) * 0.5;
         }
       } else if (isComparison && isFullHeight) {
-        // Lift target slightly to comfortably frame floating Run A / Run B headers
         cy += Math.min(4.0, refBuildingH * 0.06);
       }
 
@@ -1879,7 +2135,6 @@
       } else if (preset === "lobby") {
         dir = new THREE.Vector3(isComparison ? 0.14 : 0.32, 0.14, 0.96).normalize();
       } else if (isComparison && focusRun < 0) {
-        // Cleaner, slightly angled frontal framing so both towers stay equally legible side-by-side
         dir = useCore
           ? new THREE.Vector3(0.18, 0.22, 0.96).normalize()
           : new THREE.Vector3(0.08, 0.08, 0.99).normalize();
@@ -1910,7 +2165,9 @@
     }
 
     function applyCameraImmediate(pose) {
-      const aspect = Math.max(0.25, viewport.clientWidth / Math.max(1, viewport.clientHeight));
+      const vpW = viewport ? viewport.clientWidth : 800;
+      const vpH = viewport ? viewport.clientHeight : 600;
+      const aspect = Math.max(0.25, vpW / Math.max(1, vpH));
       state.isOrtho = pose.isOrtho;
       if (pose.isOrtho) {
         const hh = pose.orthoHalfH;
@@ -1982,237 +2239,634 @@
       }
     }
 
-    // ---- Build UI: Top Pills + Right Sidebar Roster / Bank Accordion / Run Cards ----
-    const topPillsEl = document.getElementById("bank-pills");
-    const bankListEl = document.getElementById("bank-list");
-    const rosterEl = document.getElementById("car-roster");
-    const rosterTitle = document.getElementById("roster-title");
-    const rosterHint = document.getElementById("roster-hint");
-    const cmpSidebarRunsEl = document.getElementById("cmp-sidebar-runs");
-
-    const bankPillEls = [];
-    const bankCardEls = [];
-    const carChipEls = isComparison ? [] : new Array(primaryRun.numElevators);
-    const rosterCells = isComparison ? [] : new Array(primaryRun.numElevators);
-    const focusPillEls = [];
-    const cmpRunCards = [];
-
-    if (isComparison) {
-      // Topbar quick focus pills: Both | Focus A | Focus B
-      const addFocusPill = (label, color, focusIdx) => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "bank-pill" + (focusIdx === -1 ? " active" : "");
-        if (color) {
-          const dot = document.createElement("span");
-          dot.className = "bank-dot";
-          dot.style.background = color;
-          btn.appendChild(dot);
-        }
-        btn.appendChild(document.createTextNode(label));
-        btn.addEventListener("click", () => focusComparisonRun(focusIdx));
-        if (topPillsEl) topPillsEl.appendChild(btn);
-        focusPillEls.push({ focusIdx, el: btn });
-      };
-      addFocusPill("Both Runs", null, -1);
-      addFocusPill("Focus A", EA.RUN_A_HEX, 0);
-      addFocusPill("Focus B", EA.RUN_B_HEX, 1);
-
-      // Sidebar Run A & Run B summary cards
-      if (cmpSidebarRunsEl) {
-        for (let rIdx = 0; rIdx < 2; rIdx++) {
-          const r = runs[rIdx];
-          const card = document.createElement("div");
-          card.className = `cmp-run-card ${rIdx === 0 ? "run-a" : "run-b"}`;
-
-          const head = document.createElement("div");
-          head.className = "cmp-run-card-head";
-          const nameEl = document.createElement("span");
-          nameEl.className = "cmp-run-card-name";
-          nameEl.textContent = `${rIdx === 0 ? "A" : "B"} · ${runLabels[rIdx]}`;
-          nameEl.title = runLabels[rIdx];
-          const doneBadge = document.createElement("span");
-          doneBadge.className = "run-done-badge collapsed";
-          head.append(nameEl, doneBadge);
-
-          const meta = document.createElement("div");
-          meta.className = "cmp-run-card-meta";
-          const waitSpan = document.createElement("span");
-          waitSpan.textContent = "Wait 0";
-          const rideSpan = document.createElement("span");
-          rideSpan.textContent = "Ride 0";
-          const doneSpan = document.createElement("span");
-          doneSpan.textContent = `Done 0/${r.passengers.length}`;
-          meta.append(waitSpan, rideSpan, doneSpan);
-
-          card.append(head, meta);
-          card.addEventListener("click", () => focusComparisonRun(rIdx));
-          cmpSidebarRunsEl.appendChild(card);
-          cmpRunCards.push({ card, doneBadge, waitSpan, rideSpan, doneSpan });
-        }
-      }
-    } else {
-      const numBanks = primaryRun.numBanks;
-      const banks = primaryRun.banks;
-      const numElevators = primaryRun.numElevators;
-      const numFloors = primaryRun.numFloors;
-      const capacity = primaryRun.capacity;
-      const isSmallBuilding = primaryRun.isSmallBuilding;
-      const isExpressCar = primaryRun.isExpressCar;
-      const servedSets = primaryRun.servedSets;
-
-      if (numBanks > 1 && topPillsEl) {
-        const addTopPill = (label, sub, color, bankId) => {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "bank-pill" + (bankId === -1 ? " active" : "");
-          if (color) {
-            const dot = document.createElement("span");
-            dot.className = "bank-dot";
-            dot.style.background = color;
-            btn.appendChild(dot);
-          }
-          btn.appendChild(document.createTextNode(label));
-          if (sub) {
-            const sp = document.createElement("span");
-            sp.className = "pill-sub";
-            sp.textContent = sub;
-            btn.appendChild(sp);
-          }
-          btn.addEventListener("click", () => selectBank(bankId));
-          topPillsEl.appendChild(btn);
-          bankPillEls.push({ bankId, el: btn });
-        };
-        addTopPill(`All ${numElevators}`, `F1–${numFloors}`, null, -1);
-        for (let bIdx = 0; bIdx < numBanks; bIdx++) {
-          const b = banks[bIdx];
-          addTopPill(b.short, b.band_label, b.color, bIdx);
-        }
-      } else if (topPillsEl) {
-        topPillsEl.classList.add("empty");
+    // ---- Dynamic Mode DOM Builder (enables hot-swapping Single <-> Comparison without page reload) ----
+    function ensureModeDom(targetIsComparison) {
+      const wantMode = targetIsComparison ? "comparison" : "single";
+      const curMode = appEl ? appEl.dataset.viewerMode : wantMode;
+      const hasTargetWorkspace = targetIsComparison
+        ? Boolean(document.getElementById("cmp-kpi-strip"))
+        : Boolean(document.getElementById("kpi-strip"));
+      if (curMode === wantMode && hasTargetWorkspace) {
+        return;
       }
 
-      if (isSmallBuilding && bankListEl && rosterEl) {
-        bankListEl.classList.add("collapsed");
-        if (rosterTitle) rosterTitle.textContent = `Elevators (${numElevators})`;
-        if (rosterHint) rosterHint.textContent = "Click to follow";
-        for (let e = 0; e < numElevators; e++) {
-          const row = document.createElement("div");
-          row.className = "car-row";
+      if (appEl) appEl.dataset.viewerMode = wantMode;
+      if (brandModeTag) brandModeTag.classList.toggle("brand-tag-cmp", targetIsComparison);
 
-          const swatch = document.createElement("span");
-          swatch.className = "car-swatch";
-          swatch.style.backgroundColor = elevatorAccentHex(e);
+      const railTitle = document.querySelector("#floor-rail .rail-title");
+      if (railTitle) railTitle.textContent = targetIsComparison ? "A | B" : "Floors";
 
-          const idSpan = document.createElement("span");
-          idSpan.className = "car-id";
-          idSpan.textContent = isExpressCar[e] ? `E${e}*` : `E${e}`;
-          if (isExpressCar[e]) {
-            idSpan.title = `Express: serves ${servedSets[e].size}/${numFloors} floors`;
-          }
-
-          const floorSpan = document.createElement("span");
-          floorSpan.className = "car-floor";
-          floorSpan.textContent = "F1";
-
-          const loadSpan = document.createElement("span");
-          loadSpan.className = "car-load";
-          loadSpan.textContent = `0/${capacity}`;
-
-          const stateSpan = document.createElement("span");
-          stateSpan.className = "car-state state-IDLE";
-          stateSpan.textContent = "IDLE";
-
-          row.append(swatch, idSpan, floorSpan, loadSpan, stateSpan);
-          row.addEventListener("click", () => selectCar(0, e, false));
-          rosterEl.appendChild(row);
-          rosterCells[e] = { row, floorSpan, loadSpan, stateSpan };
+      // 1) Rebuild #meta-pills in topbar
+      const metaPills = document.getElementById("meta-pills") || document.querySelector(".meta-pills");
+      if (metaPills) {
+        metaPills.textContent = "";
+        if (targetIsComparison) {
+          metaPills.append(
+            mkEl("span", { className: "pill pill-run-a" }, [
+              mkEl("span", { className: "run-dot run-dot-a" }),
+              mkEl("span", { className: "pill-label", textContent: "A" }),
+              mkEl("span", { id: "meta-run-a" }),
+              mkEl("select", {
+                id: "select-run-a",
+                className: "cmp-run-select collapsed",
+                "aria-label": "Select Run A algorithm",
+              }),
+              mkEl("span", { id: "meta-run-a-done", className: "run-done-badge collapsed" }),
+            ]),
+            mkEl("button", {
+              type: "button",
+              id: "btn-swap-runs",
+              className: "btn btn-sm btn-swap-runs",
+              title: "Swap Run A and Run B",
+              textContent: "⇄",
+            }),
+            mkEl("span", { className: "pill pill-run-b" }, [
+              mkEl("span", { className: "run-dot run-dot-b" }),
+              mkEl("span", { className: "pill-label", textContent: "B" }),
+              mkEl("span", { id: "meta-run-b" }),
+              mkEl("select", {
+                id: "select-run-b",
+                className: "cmp-run-select collapsed",
+                "aria-label": "Select Run B algorithm",
+              }),
+              mkEl("span", { id: "meta-run-b-done", className: "run-done-badge collapsed" }),
+            ]),
+            mkEl("span", { className: "pill pill-fairness collapsed", id: "meta-fairness-pill" }, [
+              mkEl("span", { className: "pill-label", textContent: "Fairness" }),
+              mkEl("span", { id: "meta-fairness" }),
+            ]),
+            mkEl("span", { className: "pill" }, [
+              mkEl("span", { className: "pill-label", textContent: "Idle" }),
+              mkEl("span", { id: "meta-idle" }),
+            ]),
+            mkEl("span", { className: "pill" }, [
+              mkEl("span", { className: "pill-label", textContent: "Banking" }),
+              mkEl("span", { id: "meta-banking" }),
+            ]),
+            mkEl("span", { className: "pill" }, [
+              mkEl("span", { className: "pill-label", textContent: "Building" }),
+              mkEl("span", { id: "meta-building" }),
+            ]),
+            mkEl("span", { className: "pill" }, [
+              mkEl("span", { className: "pill-label", textContent: "Dwell" }),
+              mkEl("span", { id: "meta-dwell" }),
+            ]),
+            mkEl("span", { className: "pill pill-rejected collapsed", id: "meta-rejected-pill" }, [
+              mkEl("span", { className: "pill-label", textContent: "Rejected" }),
+              mkEl("span", { id: "meta-rejected", textContent: "0" }),
+            ]),
+            mkEl("span", { className: "pill pill-live collapsed", id: "perpetual-badge" }, [
+              mkEl("span", { className: "live-dot" }),
+              mkEl("span", { id: "perpetual-counter-text", textContent: "LIVE" }),
+            ])
+          );
+        } else {
+          metaPills.append(
+            mkEl("span", { className: "pill" }, [
+              mkEl("span", { className: "pill-label", textContent: "Dispatcher" }),
+              mkEl("span", { id: "meta-dispatcher" }),
+            ]),
+            mkEl("span", { className: "pill" }, [
+              mkEl("span", { className: "pill-label", textContent: "Idle" }),
+              mkEl("span", { id: "meta-idle" }),
+            ]),
+            mkEl("span", { className: "pill" }, [
+              mkEl("span", { className: "pill-label", textContent: "Banking" }),
+              mkEl("span", { id: "meta-banking" }),
+            ]),
+            mkEl("span", { className: "pill" }, [
+              mkEl("span", { className: "pill-label", textContent: "Building" }),
+              mkEl("span", { id: "meta-building" }),
+            ]),
+            mkEl("span", { className: "pill" }, [
+              mkEl("span", { className: "pill-label", textContent: "Dwell" }),
+              mkEl("span", { id: "meta-dwell" }),
+            ]),
+            mkEl("span", { className: "pill pill-rejected collapsed", id: "meta-rejected-pill" }, [
+              mkEl("span", { className: "pill-label", textContent: "Rejected" }),
+              mkEl("span", { id: "meta-rejected", textContent: "0" }),
+            ]),
+            mkEl("span", { className: "pill pill-live collapsed", id: "perpetual-badge" }, [
+              mkEl("span", { className: "live-dot" }),
+              mkEl("span", { id: "perpetual-counter-text", textContent: "LIVE" }),
+            ])
+          );
         }
-      } else if (bankListEl && rosterEl) {
-        rosterEl.classList.add("collapsed");
-        if (rosterTitle) rosterTitle.textContent = `Banks (${numBanks} · ${numElevators} cars)`;
-        if (rosterHint) rosterHint.textContent = "Click to expand";
-        for (let bIdx = 0; bIdx < numBanks; bIdx++) {
-          const b = banks[bIdx];
-          const card = document.createElement("div");
-          card.className = "bank-card";
+      }
 
-          const head = document.createElement("div");
-          head.className = "bank-head";
+      // 2) Rebuild preset pins & middle sidebar card
+      const presetPins = document.getElementById("preset-pins");
+      if (presetPins) {
+        presetPins.textContent = "";
+        if (targetIsComparison) {
+          presetPins.append(
+            mkEl("button", { type: "button", id: "btn-cam-iso", className: "btn pin-btn", title: "Both towers overview (R)", textContent: "Full Tower" }),
+            mkEl("button", { type: "button", id: "btn-cam-front", className: "btn pin-btn", title: "Straight-on elevation", textContent: "Front" }),
+            mkEl("button", { type: "button", id: "btn-cam-focus-a", className: "btn pin-btn btn-focus-a", title: "Frame Run A tower (A)", textContent: "Focus A" }),
+            mkEl("button", { type: "button", id: "btn-cam-focus-b", className: "btn pin-btn btn-focus-b", title: "Frame Run B tower (B)", textContent: "Focus B" }),
+            mkEl("button", { type: "button", id: "btn-cam-lobby", className: "btn pin-btn", title: "Ground floor lobby (F1)", textContent: "Lobby F1" }),
+            mkEl("button", { type: "button", id: "btn-cam-mid", className: "btn pin-btn", title: "Mid-tower floors", textContent: "Mid-Tower" }),
+            mkEl("button", { type: "button", id: "btn-cam-sky", className: "btn pin-btn", title: "Upper floors & penthouse", textContent: "Sky / Roof" }),
+            mkEl("button", { type: "button", id: "btn-cam-top", className: "btn pin-btn", title: "Overhead core plan", textContent: "Top Plan" }),
+            mkEl("button", { type: "button", id: "btn-cam-hotspot", className: "btn pin-btn btn-hotspot pin-span-2", title: "Fly to worst live queue (H)", textContent: "Hotspot" })
+          );
+        } else {
+          presetPins.append(
+            mkEl("button", { type: "button", id: "btn-cam-iso", className: "btn pin-btn", title: "Full building overview (R)", textContent: "Full Tower" }),
+            mkEl("button", { type: "button", id: "btn-cam-front", className: "btn pin-btn", title: "Straight-on elevation", textContent: "Front" }),
+            mkEl("button", { type: "button", id: "btn-cam-lobby", className: "btn pin-btn", title: "Ground floor lobby (F1)", textContent: "Lobby F1" }),
+            mkEl("button", { type: "button", id: "btn-cam-mid", className: "btn pin-btn", title: "Mid-tower floors", textContent: "Mid-Tower" }),
+            mkEl("button", { type: "button", id: "btn-cam-sky", className: "btn pin-btn", title: "Upper floors & penthouse", textContent: "Sky / Roof" }),
+            mkEl("button", { type: "button", id: "btn-cam-top", className: "btn pin-btn", title: "Overhead core plan", textContent: "Top Plan" }),
+            mkEl("button", { type: "button", id: "btn-cam-corridor", className: "btn pin-btn", title: "Step inside active bank corridor", textContent: "Inside Bay" }),
+            mkEl("button", { type: "button", id: "btn-cam-hotspot", className: "btn pin-btn btn-hotspot", title: "Fly to floor with worst live queue (H)", textContent: "Hotspot" })
+          );
+        }
+      }
 
-          const nameWrap = document.createElement("div");
-          nameWrap.className = "bank-name-wrap";
-          const dot = document.createElement("span");
-          dot.className = "bank-dot";
-          dot.style.background = b.color;
-          const nameEl = document.createElement("span");
-          nameEl.className = "bank-name";
-          nameEl.textContent = `${b.short} ${b.name}`;
-          const bandEl = document.createElement("span");
-          bandEl.className = "bank-band";
-          bandEl.textContent = b.band_label;
-          nameWrap.append(dot, nameEl, bandEl);
+      const sidebar = document.getElementById("hud-sidebar");
+      const hudCards = sidebar ? sidebar.querySelectorAll(".hud-card") : [];
+      if (hudCards.length >= 2) {
+        const midCard = hudCards[1];
+        midCard.textContent = "";
+        if (targetIsComparison) {
+          midCard.append(
+            mkEl("div", { className: "section-header" }, [
+              mkEl("span", { className: "section-title", textContent: "Runs" }),
+              mkEl("span", { className: "section-hint", textContent: "Click to focus" }),
+            ]),
+            mkEl("div", { id: "cmp-sidebar-runs", className: "cmp-sidebar-runs" })
+          );
+        } else {
+          midCard.append(
+            mkEl("div", { className: "section-header" }, [
+              mkEl("span", { className: "section-title", id: "roster-title", textContent: "Elevators" }),
+              mkEl("span", { className: "section-hint", id: "roster-hint", textContent: "Click to follow" }),
+            ]),
+            mkEl("div", { id: "bank-list" }),
+            mkEl("div", { id: "car-roster" })
+          );
+        }
+      }
 
-          const isoBtn = document.createElement("button");
-          isoBtn.type = "button";
-          isoBtn.className = "btn btn-sm";
-          isoBtn.textContent = "Focus";
-          isoBtn.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            selectBank(state.isolatedBank === bIdx ? -1 : bIdx);
-          });
+      const stageHint = document.getElementById("stage-hint");
+      if (stageHint) {
+        stageHint.textContent = targetIsComparison
+          ? "Drag to orbit/pan · Scroll to zoom · Hover/click pax or car · 1/2/3 view · A/B focus · D dest · M morph · H hotspot · R reset"
+          : "Drag to orbit/pan · Scroll to zoom · Hover/click pax or car · 1/2/3 view · D dest · M morph · H hotspot · R reset";
+      }
 
-          head.append(nameWrap, isoBtn);
-          head.addEventListener("click", () => card.classList.toggle("expanded"));
+      // 3) Rebuild #analytics-workspace
+      const ws = document.getElementById("analytics-workspace");
+      if (ws) {
+        ws.textContent = "";
+        if (targetIsComparison) {
+          delete ws.dataset.splitTable;
+          ws.dataset.compareMode = "true";
+          const mkCmpKpi = (label, prefix, defVal, wide) =>
+            mkEl("div", { className: `kpi-card cmp-kpi-card${wide ? " kpi-card-wide" : ""}` }, [
+              mkEl("div", { className: "cmp-kpi-top" }, [
+                mkEl("span", { className: "kpi-label", textContent: label }),
+                mkEl("span", { className: "cmp-delta delta-neutral", id: `${prefix}-d`, textContent: "—" }),
+              ]),
+              mkEl("div", { className: "cmp-kpi-vals" }, [
+                mkEl("span", { className: "cmp-val-a", id: `${prefix}-a`, textContent: defVal }),
+                mkEl("span", { className: "cmp-val-b", id: `${prefix}-b`, textContent: defVal }),
+              ]),
+            ]);
 
-          const stats = document.createElement("div");
-          stats.className = "bank-stats";
-          const loadText = document.createElement("span");
-          loadText.textContent = "Load 0%";
-          const meter = document.createElement("div");
-          meter.className = "load-meter";
-          const meterFill = document.createElement("div");
-          meterFill.className = "load-meter-fill";
-          meterFill.style.background = b.color;
-          meter.appendChild(meterFill);
-          const waitText = document.createElement("span");
-          waitText.textContent = "Q 0";
-          stats.append(loadText, meter, waitText);
+          ws.append(
+            mkEl("section", { id: "cmp-kpi-strip", "aria-label": "Live head-to-head KPI delta summary" }, [
+              mkCmpKpi("Avg Wait", "cmp-kpi-avg-wait", "—", false),
+              mkCmpKpi("P95 Wait", "cmp-kpi-p95-wait", "—", false),
+              mkCmpKpi("Max Wait", "cmp-kpi-max-wait", "0t", false),
+              mkCmpKpi("Avg Total", "cmp-kpi-avg-total", "—", false),
+              mkCmpKpi("Delivered", "cmp-kpi-done", "0/0", false),
+              mkCmpKpi("Missed", "cmp-kpi-missed", "0", false),
+              mkCmpKpi("Idle %", "cmp-kpi-idle", "0%", true),
+            ]),
+            mkEl("div", { id: "cmp-dash-grid" }, [
+              mkEl("section", { id: "panel-cmp-matrices", className: "a-panel" }, [
+                mkEl("div", { className: "a-panel-head" }, [
+                  mkEl("span", { className: "a-panel-title", textContent: "Side-by-Side 2D Shaft Matrices" }),
+                  mkEl("span", { className: "a-panel-sub", textContent: "Synced tick-for-tick" }),
+                ]),
+                mkEl("div", { className: "a-panel-body no-pad cmp-matrix-pair" }, [
+                  mkEl("div", { className: "cmp-matrix-col" }, [
+                    mkEl("div", { className: "cmp-subhead cmp-subhead-a" }, [
+                      mkEl("span", { className: "cmp-subhead-label" }, [
+                        mkEl("span", { className: "run-dot run-dot-a" }),
+                        mkEl("span", { id: "cmp-matrix-a-title", textContent: "Run A" }),
+                      ]),
+                      mkEl("span", { className: "cmp-subhead-status", id: "cmp-matrix-a-status" }),
+                    ]),
+                    mkEl("div", { className: "cmp-canvas-wrap" }, [
+                      mkEl("canvas", { id: "cmp-matrix-a-canvas", className: "chart-canvas cmp-matrix-canvas" }),
+                    ]),
+                  ]),
+                  mkEl("div", { className: "cmp-matrix-col" }, [
+                    mkEl("div", { className: "cmp-subhead cmp-subhead-b" }, [
+                      mkEl("span", { className: "cmp-subhead-label" }, [
+                        mkEl("span", { className: "run-dot run-dot-b" }),
+                        mkEl("span", { id: "cmp-matrix-b-title", textContent: "Run B" }),
+                      ]),
+                      mkEl("span", { className: "cmp-subhead-status", id: "cmp-matrix-b-status" }),
+                    ]),
+                    mkEl("div", { className: "cmp-canvas-wrap" }, [
+                      mkEl("canvas", { id: "cmp-matrix-b-canvas", className: "chart-canvas cmp-matrix-canvas" }),
+                    ]),
+                  ]),
+                ]),
+              ]),
+              mkEl("section", { id: "panel-cmp-timespace", className: "a-panel" }, [
+                mkEl("div", { className: "a-panel-head" }, [
+                  mkEl("span", { className: "a-panel-title", textContent: "Paired Time–Space Trajectories" }),
+                  mkEl("span", { className: "a-panel-sub", id: "cmp-ts-sub", textContent: "Shared time axis · drag either chart to scrub" }),
+                ]),
+                mkEl("div", { className: "a-panel-body cmp-ts-stack" }, [
+                  mkEl("div", { className: "cmp-ts-row" }, [
+                    mkEl("div", { className: "cmp-ts-tag cmp-ts-tag-a" }, [
+                      mkEl("span", { className: "run-dot run-dot-a" }),
+                      mkEl("span", { id: "cmp-ts-a-label", textContent: "Run A" }),
+                      mkEl("span", { className: "cmp-subhead-status", id: "cmp-ts-a-status" }),
+                    ]),
+                    mkEl("div", { className: "cmp-canvas-wrap" }, [
+                      mkEl("canvas", { id: "cmp-ts-a-canvas", className: "chart-canvas cmp-scrub-canvas" }),
+                    ]),
+                  ]),
+                  mkEl("div", { className: "cmp-ts-row" }, [
+                    mkEl("div", { className: "cmp-ts-tag cmp-ts-tag-b" }, [
+                      mkEl("span", { className: "run-dot run-dot-b" }),
+                      mkEl("span", { id: "cmp-ts-b-label", textContent: "Run B" }),
+                      mkEl("span", { className: "cmp-subhead-status", id: "cmp-ts-b-status" }),
+                    ]),
+                    mkEl("div", { className: "cmp-canvas-wrap" }, [
+                      mkEl("canvas", { id: "cmp-ts-b-canvas", className: "chart-canvas cmp-scrub-canvas" }),
+                    ]),
+                  ]),
+                ]),
+              ]),
+              mkEl("div", { id: "panel-cmp-bottom-mid" }, [
+                mkEl("section", { id: "panel-cmp-hist", className: "a-panel" }, [
+                  mkEl("div", { className: "a-panel-head" }, [
+                    mkEl("span", { className: "a-panel-title", textContent: "Distribution (A vs B)" }),
+                    mkEl("div", { className: "seg-tabs" }, [
+                      mkEl("button", { type: "button", id: "tab-wait", className: "seg-btn active", textContent: "Wait" }),
+                      mkEl("button", { type: "button", id: "tab-total", className: "seg-btn", textContent: "Total" }),
+                    ]),
+                  ]),
+                  mkEl("div", { className: "a-panel-body" }, [
+                    mkEl("canvas", { id: "cmp-hist-canvas", className: "chart-canvas" }),
+                  ]),
+                ]),
+                mkEl("section", { id: "panel-cmp-trend", className: "a-panel" }, [
+                  mkEl("div", { className: "a-panel-head" }, [
+                    mkEl("span", { className: "a-panel-title", textContent: "Queue Depth Overlay" }),
+                    mkEl("span", { className: "a-panel-sub", id: "cmp-trend-sub", textContent: "Drag to scrub" }),
+                  ]),
+                  mkEl("div", { className: "a-panel-body" }, [
+                    mkEl("canvas", { id: "cmp-trend-canvas", className: "chart-canvas cmp-scrub-canvas" }),
+                  ]),
+                ]),
+              ]),
+              mkEl("section", { id: "panel-cmp-table", className: "a-panel" }, [
+                mkEl("div", { className: "a-panel-head" }, [
+                  mkEl("span", { className: "a-panel-title", textContent: "Head-to-Head Summary" }),
+                  mkEl("span", { className: "a-panel-sub", textContent: "Live Δ (B − A)" }),
+                ]),
+                mkEl("div", { className: "a-panel-body no-pad table-wrap" }, [
+                  mkEl("table", { className: "a-table cmp-table" }, [
+                    mkEl("thead", null, [
+                      mkEl("tr", null, [
+                        mkEl("th", { textContent: "Metric" }),
+                        mkEl("th", { className: "col-a", id: "cmp-tbl-head-a", textContent: "Run A" }),
+                        mkEl("th", { className: "col-b", id: "cmp-tbl-head-b", textContent: "Run B" }),
+                        mkEl("th", { textContent: "Δ (B−A)" }),
+                        mkEl("th", { textContent: "% Chg" }),
+                      ]),
+                    ]),
+                    mkEl("tbody", { id: "cmp-summary-table-body" }),
+                  ]),
+                ]),
+              ]),
+            ])
+          );
+        } else {
+          delete ws.dataset.compareMode;
+          ws.dataset.splitTable = "banks";
+          const mkSingleKpi = (label, valId, defVal, valCls, subId, subDef, wide) => {
+            const mainKids = [mkEl("span", { className: `kpi-val${valCls ? " " + valCls : ""}`, id: valId, textContent: defVal })];
+            if (subId) mainKids.push(mkEl("span", { className: "kpi-sub", id: subId, textContent: subDef || "" }));
+            return mkEl("div", { className: `kpi-card${wide ? " kpi-card-wide" : ""}` }, [
+              mkEl("div", { className: "kpi-label", textContent: label }),
+              mkEl("div", { className: "kpi-main" }, mainKids),
+            ]);
+          };
 
-          const carsWrap = document.createElement("div");
-          carsWrap.className = "bank-cars";
-          for (const eid of b.elevator_ids) {
-            const chip = document.createElement("div");
-            chip.className = "car-chip";
-            const cdot = document.createElement("span");
-            cdot.className = "car-dot";
-            cdot.style.background = "#64748b";
-            const cid = document.createElement("span");
-            cid.textContent = `E${eid}`;
-            const cinfo = document.createElement("span");
-            cinfo.style.color = "#94a3b8";
-            cinfo.textContent = `F1 0/${capacity}`;
-            chip.append(cdot, cid, cinfo);
-            chip.addEventListener("click", () => selectCar(0, eid, true));
-            carsWrap.appendChild(chip);
-            carChipEls[eid] = { chip, cdot, cinfo };
-          }
-
-          card.append(head, stats, carsWrap);
-          bankListEl.appendChild(card);
-          bankCardEls.push({ card, isoBtn, loadText, meterFill, waitText });
+          ws.append(
+            mkEl("section", { id: "kpi-strip", "aria-label": "Live KPI summary" }, [
+              mkSingleKpi("Avg Wait", "kpi-avg-wait", "—", "", null, null, false),
+              mkSingleKpi("P95 Wait", "kpi-p95-wait", "—", "", null, null, false),
+              mkSingleKpi("Max Wait", "kpi-max-wait", "0t", "", null, null, false),
+              mkSingleKpi("Avg Total", "kpi-avg-total", "—", "", "kpi-p95-total", "p95 —", false),
+              mkSingleKpi("Delivered", "kpi-done", "0/0", "ok", "kpi-done-pct", "—", false),
+              mkSingleKpi("Active Queue", "kpi-queue", "0", "warn", "kpi-riding", "0 riding", false),
+              mkSingleKpi("Missed / Idle", "kpi-missed", "0", "ok", "kpi-idle", "0% idle", true),
+            ]),
+            mkEl("div", { id: "dash-grid" }, [
+              mkEl("section", { id: "panel-matrix", className: "a-panel" }, [
+                mkEl("div", { className: "a-panel-head" }, [
+                  mkEl("span", { className: "a-panel-title", textContent: "Live 2D Shaft × Floor Matrix" }),
+                  mkEl("span", { className: "a-panel-sub", textContent: "Click bank header or car" }),
+                ]),
+                mkEl("div", { className: "a-panel-body no-pad" }, [
+                  mkEl("canvas", { id: "matrix-canvas", className: "chart-canvas" }),
+                ]),
+              ]),
+              mkEl("section", { id: "panel-timespace", className: "a-panel" }, [
+                mkEl("div", { className: "a-panel-head" }, [
+                  mkEl("span", { className: "a-panel-title", textContent: "Time–Space Trajectories" }),
+                  mkEl("span", { className: "a-panel-sub", id: "ts-sub", textContent: "Drag to scrub" }),
+                ]),
+                mkEl("div", { className: "a-panel-body" }, [
+                  mkEl("canvas", { id: "ts-canvas", className: "chart-canvas" }),
+                ]),
+              ]),
+              mkEl("div", { id: "panel-bottom-mid" }, [
+                mkEl("section", { id: "panel-hist", className: "a-panel" }, [
+                  mkEl("div", { className: "a-panel-head" }, [
+                    mkEl("span", { className: "a-panel-title", textContent: "Distribution" }),
+                    mkEl("div", { className: "seg-tabs" }, [
+                      mkEl("button", { type: "button", id: "tab-wait", className: "seg-btn active", textContent: "Wait" }),
+                      mkEl("button", { type: "button", id: "tab-total", className: "seg-btn", textContent: "Total" }),
+                    ]),
+                  ]),
+                  mkEl("div", { className: "a-panel-body" }, [
+                    mkEl("canvas", { id: "hist-canvas", className: "chart-canvas" }),
+                  ]),
+                ]),
+                mkEl("section", { id: "panel-trend", className: "a-panel" }, [
+                  mkEl("div", { className: "a-panel-head" }, [
+                    mkEl("span", { className: "a-panel-title", textContent: "Queue & Fleet Util" }),
+                    mkEl("span", { className: "a-panel-sub", textContent: "Drag to scrub" }),
+                  ]),
+                  mkEl("div", { className: "a-panel-body" }, [
+                    mkEl("canvas", { id: "trend-canvas", className: "chart-canvas" }),
+                  ]),
+                ]),
+              ]),
+              mkEl("div", { id: "split-table-switcher", className: "split-table-bar" }, [
+                mkEl("div", { className: "seg-tabs" }, [
+                  mkEl("button", { type: "button", id: "split-tab-banks", className: "seg-btn active", textContent: "Bank Performance" }),
+                  mkEl("button", { type: "button", id: "split-tab-worst", className: "seg-btn", textContent: "Longest Waits (Live)" }),
+                ]),
+                mkEl("span", { className: "a-panel-sub", textContent: "Click row to filter / select" }),
+              ]),
+              mkEl("section", { id: "panel-banks", className: "a-panel" }, [
+                mkEl("div", { className: "a-panel-head" }, [
+                  mkEl("span", { className: "a-panel-title", textContent: "Bank Performance" }),
+                  mkEl("span", { className: "a-panel-sub", textContent: "Click row to filter" }),
+                ]),
+                mkEl("div", { className: "a-panel-body no-pad table-wrap" }, [
+                  mkEl("table", { className: "a-table" }, [
+                    mkEl("thead", null, [
+                      mkEl("tr", null, [
+                        mkEl("th", { textContent: "Bank" }),
+                        mkEl("th", { textContent: "Load" }),
+                        mkEl("th", { textContent: "Q" }),
+                        mkEl("th", { textContent: "Avg W" }),
+                        mkEl("th", { textContent: "Max W" }),
+                        mkEl("th", { textContent: "Miss" }),
+                        mkEl("th", { textContent: "Idle" }),
+                      ]),
+                    ]),
+                    mkEl("tbody", { id: "bank-table-body" }),
+                  ]),
+                ]),
+              ]),
+              mkEl("section", { id: "panel-worst", className: "a-panel" }, [
+                mkEl("div", { className: "a-panel-head" }, [
+                  mkEl("span", { className: "a-panel-title", textContent: "Longest Waits (Live)" }),
+                  mkEl("span", { className: "a-panel-sub", textContent: "Click to highlight car" }),
+                ]),
+                mkEl("div", { className: "a-panel-body no-pad table-wrap" }, [
+                  mkEl("table", { className: "a-table" }, [
+                    mkEl("thead", null, [
+                      mkEl("tr", null, [
+                        mkEl("th", { textContent: "Pax" }),
+                        mkEl("th", { textContent: "Trip" }),
+                        mkEl("th", { textContent: "Car" }),
+                        mkEl("th", { textContent: "Wait" }),
+                        mkEl("th", { textContent: "State" }),
+                      ]),
+                    ]),
+                    mkEl("tbody", { id: "worst-table-body" }),
+                  ]),
+                ]),
+              ]),
+            ])
+          );
         }
       }
     }
 
-    // ---- Bank / Run / Car Selection ----
-    const selCarPill = document.getElementById("selected-car-pill");
-    const selCarText = document.getElementById("selected-car-text");
-    const selCarStops = document.getElementById("selected-car-stops");
-    const paxHoverTip = document.getElementById("pax-hover-tip");
-    const btnFollowCar = document.getElementById("btn-follow-car");
-    const btnClearCar = document.getElementById("btn-clear-car");
+    // ---- Topbar Metadata & Rejected-Row Indicator & Live Perpetual Counter ----
+    function updateRejectedBadge() {
+      const pill = document.getElementById("meta-rejected-pill");
+      const valEl = document.getElementById("meta-rejected");
+      if (!pill || !valEl) return;
 
+      if (isComparison && runs.length >= 2) {
+        const sA = summarizeRejectedRows(runs[0].rejected);
+        const sB = summarizeRejectedRows(runs[1].rejected);
+        if (sA.count === 0 && sB.count === 0) {
+          pill.classList.add("collapsed");
+          pill.title = "";
+          valEl.textContent = "0";
+          return;
+        }
+        pill.classList.remove("collapsed");
+        if (sA.count === sB.count) {
+          valEl.textContent = `${sA.count} ${sA.count === 1 ? "row" : "rows"}`;
+        } else {
+          valEl.textContent = `A:${sA.count} · B:${sB.count}`;
+        }
+        const tipParts = [];
+        if (sA.count > 0) tipParts.push(`Run A (${runLabels[0]}):\n${sA.tooltip}`);
+        if (sB.count > 0) tipParts.push(`Run B (${runLabels[1]}):\n${sB.tooltip}`);
+        pill.title = tipParts.join("\n\n");
+      } else if (primaryRun) {
+        const s = summarizeRejectedRows(primaryRun.rejected);
+        if (s.count === 0) {
+          pill.classList.add("collapsed");
+          pill.title = "";
+          valEl.textContent = "0";
+          return;
+        }
+        pill.classList.remove("collapsed");
+        valEl.textContent = `${s.count} ${s.count === 1 ? "row" : "rows"}`;
+        pill.title = s.tooltip;
+      }
+    }
+
+    function updateTopbarMetadata() {
+      if (isComparison && runs.length >= 2) {
+        const rA = runs[0];
+        const rB = runs[1];
+        const mA = runMetas[0] || {};
+        const mB = runMetas[1] || {};
+        const fairA = formatFairnessParams(mA, rA.dispatcher) || formatFairnessParams(mA, runLabels[0]);
+        const fairB = formatFairnessParams(mB, rB.dispatcher) || formatFairnessParams(mB, runLabels[1]);
+        const bankA = inferBankingMode(rA, mA);
+        const bankB = inferBankingMode(rB, mB);
+        const dwellA = formatDwellConfig(rA.config);
+        const dwellB = formatDwellConfig(rB.config);
+
+        const hasSelector = allComparisonRuns.length >= 3;
+        const metaRunAEl = document.getElementById("meta-run-a");
+        const metaRunBEl = document.getElementById("meta-run-b");
+        const selectA = document.getElementById("select-run-a");
+        const selectB = document.getElementById("select-run-b");
+        const btnSwap = document.getElementById("btn-swap-runs");
+
+        setText("meta-run-a", runLabels[0]);
+        setText("meta-run-b", runLabels[1]);
+        const tipA = `${runLabels[0]} · ${formatDispatcherDisplay(rA, mA)} · idle: ${rA.idlePolicy} · banking: ${bankA} · dwell: ${dwellA}`;
+        const tipB = `${runLabels[1]} · ${formatDispatcherDisplay(rB, mB)} · idle: ${rB.idlePolicy} · banking: ${bankB} · dwell: ${dwellB}`;
+        if (metaRunAEl) {
+          metaRunAEl.title = tipA;
+          metaRunAEl.classList.toggle("collapsed", hasSelector);
+        }
+        if (metaRunBEl) {
+          metaRunBEl.title = tipB;
+          metaRunBEl.classList.toggle("collapsed", hasSelector);
+        }
+        if (selectA && selectB) {
+          selectA.textContent = "";
+          selectB.textContent = "";
+          for (let i = 0; i < allComparisonRuns.length; i++) {
+            const entry = allComparisonRuns[i];
+            const optA = document.createElement("option");
+            optA.value = entry.id;
+            optA.textContent = entry.label;
+            selectA.appendChild(optA);
+            const optB = document.createElement("option");
+            optB.value = entry.id;
+            optB.textContent = entry.label;
+            selectB.appendChild(optB);
+          }
+          selectA.value = activePairIds[0] || "";
+          selectB.value = activePairIds[1] || "";
+          selectA.title = tipA;
+          selectB.title = tipB;
+          selectA.classList.toggle("collapsed", !hasSelector);
+          selectB.classList.toggle("collapsed", !hasSelector);
+        }
+        if (btnSwap) {
+          btnSwap.classList.toggle("collapsed", allComparisonRuns.length < 2);
+        }
+
+        const fairPill = document.getElementById("meta-fairness-pill");
+        const fairVal = document.getElementById("meta-fairness");
+        if (fairPill && fairVal) {
+          if (fairA || fairB) {
+            fairPill.classList.remove("collapsed");
+            if (fairA && fairB && fairA === fairB) {
+              fairVal.textContent = fairA;
+            } else if (fairA && fairB) {
+              fairVal.textContent = `A:${fairA} · B:${fairB}`;
+            } else if (fairA) {
+              fairVal.textContent = `A:${fairA}`;
+            } else {
+              fairVal.textContent = `B:${fairB}`;
+            }
+          } else {
+            fairPill.classList.add("collapsed");
+            fairVal.textContent = "";
+          }
+        }
+
+        setText(
+          "meta-idle",
+          rA.idlePolicy === rB.idlePolicy ? rA.idlePolicy : `${rA.idlePolicy} vs ${rB.idlePolicy}`
+        );
+        setText("meta-banking", bankA === bankB ? bankA : `${bankA} vs ${bankB}`);
+        const sameBuilding =
+          rA.numFloors === rB.numFloors &&
+          rA.numElevators === rB.numElevators &&
+          rA.capacity === rB.capacity;
+        setText(
+          "meta-building",
+          sameBuilding
+            ? `${rA.numFloors}F · ${rA.numElevators} cars · cap ${rA.capacity}`
+            : `${rA.numFloors}F/${rA.numElevators}c vs ${rB.numFloors}F/${rB.numElevators}c`
+        );
+        setText("meta-dwell", dwellA === dwellB ? dwellA : `${dwellA} vs ${dwellB}`);
+      } else if (primaryRun) {
+        const meta0 = runMetas[0] || {};
+        setText("meta-dispatcher", formatDispatcherDisplay(primaryRun, meta0));
+        setText("meta-idle", primaryRun.idlePolicy);
+        setText("meta-banking", inferBankingMode(primaryRun, meta0));
+        setText(
+          "meta-building",
+          `${primaryRun.numFloors}F · ${primaryRun.numElevators} cars · cap ${primaryRun.capacity}`
+        );
+        setText("meta-dwell", formatDwellConfig(primaryRun.config));
+      }
+
+      updateRejectedBadge();
+    }
+
+    function getLiveCounters() {
+      if (!state.liveMode || runs.length === 0) return null;
+      const extract = (r) => {
+        const lm = r.liveMetrics || {};
+        return {
+          ticks: r.maxTick,
+          totalRequested: lm.total_requested != null ? lm.total_requested : r._totalRequested || 0,
+          totalDelivered: lm.total_delivered != null ? lm.total_delivered : r._totalDelivered || 0,
+          throughputPer100: lm.throughput_per_100_ticks != null ? lm.throughput_per_100_ticks : 0,
+          activeQueue: lm.active_waiting != null ? lm.active_waiting : 0,
+          activeRiding: lm.active_riding != null ? lm.active_riding : 0,
+          avgWait: lm.avg_wait != null ? lm.avg_wait : null,
+          p95Wait: lm.p95_wait != null ? lm.p95_wait : null,
+          maxWait: lm.max_wait != null ? lm.max_wait : null,
+        };
+      };
+      if (isComparison && runs.length >= 2) {
+        return { a: extract(runs[0]), b: extract(runs[1]) };
+      }
+      return extract(runs[0]);
+    }
+
+    function syncPerpetualBadge() {
+      const badge = document.getElementById("perpetual-badge");
+      const textEl = document.getElementById("perpetual-counter-text");
+      if (!badge || !textEl) return;
+      if (!state.liveMode) {
+        badge.classList.add("collapsed");
+        return;
+      }
+      badge.classList.remove("collapsed");
+      const counters = getLiveCounters();
+      if (!counters) {
+        textEl.textContent = "LIVE";
+        return;
+      }
+      if (isComparison && counters.a && counters.b) {
+        const a = counters.a;
+        const b = counters.b;
+        textEl.textContent =
+          `LIVE · t${maxTick} · Served ${a.totalDelivered}|${b.totalDelivered} · ` +
+          `${a.throughputPer100.toFixed(1)}|${b.throughputPer100.toFixed(1)}/100t · Q ${a.activeQueue}|${b.activeQueue}`;
+      } else {
+        textEl.textContent =
+          `LIVE · t${counters.ticks} · ${counters.totalDelivered} served · ` +
+          `${counters.throughputPer100.toFixed(1)}/100t · Q ${counters.activeQueue}`;
+      }
+    }
+
+    // ---- Bank / Run / Car Selection ----
     function clearHoveredPax() {
       state.hoveredPax = null;
       if (paxHoverTip) paxHoverTip.style.display = "none";
@@ -2244,11 +2898,10 @@
     }
 
     function selectBank(bankId, shouldFrame = true) {
-      if (isComparison) return;
+      if (isComparison || !primaryRun) return;
       state.isolatedBank = bankId;
       state.followCar = false;
 
-      // Active bank filter takes precedence over a selected car in another bank
       if (
         state.selectedCar >= 0 &&
         bankId >= 0 &&
@@ -2279,7 +2932,7 @@
         bankCardEls[i].isoBtn.textContent = iso ? "Show All" : "Focus";
         if (iso) bankCardEls[i].card.classList.add("expanded");
       }
-      buildings[0].invalidateGeometry();
+      if (buildings[0]) buildings[0].invalidateGeometry();
       if (shouldFrame && renderer) {
         if (state.viewMode !== "dashboard") {
           state.pendingCameraReframe = false;
@@ -2309,7 +2962,7 @@
         state.selectedCar = eid;
       }
 
-      if (!isComparison) {
+      if (!isComparison && primaryRun) {
         for (let i = 0; i < primaryRun.numElevators; i++) {
           if (carChipEls[i]) carChipEls[i].chip.classList.toggle("selected", i === state.selectedCar);
           if (rosterCells[i]) rosterCells[i].row.classList.toggle("selected", i === state.selectedCar);
@@ -2321,9 +2974,11 @@
           selCarPill.classList.add("visible");
           if (isComparison) {
             selCarPill.style.borderColor = state.selectedRun === 0 ? EA.RUN_A_HEX : EA.RUN_B_HEX;
+          } else {
+            selCarPill.style.borderColor = "";
           }
         }
-        if (!isComparison && focusBank && primaryRun.numBanks > 1) {
+        if (!isComparison && focusBank && primaryRun && primaryRun.numBanks > 1) {
           const bId = primaryRun.shafts[state.selectedCar].bank_id;
           if (state.isolatedBank !== bId) selectBank(bId);
         }
@@ -2369,7 +3024,7 @@
       btnClearCar.addEventListener("click", () => selectCar(-1, -1));
     }
 
-    // Raycast click & hover on instanced elevator cars and 3D passengers across 1 or 2 buildings
+    // Raycast click & hover on instanced elevator cars and 3D passengers (reads current `buildings` dynamically)
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     let downXY = null;
@@ -2387,16 +3042,19 @@
       }
     }
 
-    if (renderer) {
+    function getCurrentPickSets() {
       const carPickMeshes = buildings.map((b) => b.carBodyMesh);
-      const paxPickEntries = [];
+      const paxPickMeshes = [];
+      const meshToPaxRun = new Map();
       for (let rIdx = 0; rIdx < buildings.length; rIdx++) {
-        paxPickEntries.push({ runIdx: rIdx, mesh: buildings[rIdx].paxBodyMesh });
-        paxPickEntries.push({ runIdx: rIdx, mesh: buildings[rIdx].paxHeadMesh });
+        paxPickMeshes.push(buildings[rIdx].paxBodyMesh, buildings[rIdx].paxHeadMesh);
+        meshToPaxRun.set(buildings[rIdx].paxBodyMesh, rIdx);
+        meshToPaxRun.set(buildings[rIdx].paxHeadMesh, rIdx);
       }
-      const paxPickMeshes = paxPickEntries.map((entry) => entry.mesh);
-      const meshToPaxRun = new Map(paxPickEntries.map((entry) => [entry.mesh, entry.runIdx]));
+      return { carPickMeshes, paxPickMeshes, meshToPaxRun };
+    }
 
+    if (renderer) {
       renderer.domElement.addEventListener("pointerdown", (ev) => {
         isPointerDown = true;
         downXY = [ev.clientX, ev.clientY];
@@ -2404,7 +3062,7 @@
       });
 
       renderer.domElement.addEventListener("pointermove", (ev) => {
-        if (isPointerDown || state.viewMode === "dashboard") {
+        if (isPointerDown || state.viewMode === "dashboard" || !buildings.length) {
           clearHoveredPax();
           return;
         }
@@ -2412,6 +3070,7 @@
         if (now - lastPaxHoverMs < 28) return;
         lastPaxHoverMs = now;
 
+        const { paxPickMeshes, meshToPaxRun } = getCurrentPickSets();
         const activePaxMeshes = [];
         for (let i = 0; i < paxPickMeshes.length; i++) {
           if (paxPickMeshes[i].count > 0) activePaxMeshes.push(paxPickMeshes[i]);
@@ -2431,11 +3090,13 @@
 
         if (hits.length > 0 && hits[0].instanceId != null) {
           const hitRunIdx = meshToPaxRun.get(hits[0].object);
-          const ref = hitRunIdx != null ? buildings[hitRunIdx].getPaxRef(hits[0].instanceId) : null;
+          const ref = hitRunIdx != null && buildings[hitRunIdx]
+            ? buildings[hitRunIdx].getPaxRef(hits[0].instanceId)
+            : null;
           if (ref && ref.passenger) {
             const p = ref.passenger;
             const run = runs[hitRunIdx];
-            const clampedU = Math.max(0, Math.min(run.maxTick, state.currentTick));
+            const clampedU = Math.max(run.tickOffset || 0, Math.min(run.maxTick, state.currentTick));
             state.hoveredPax = {
               runIdx: hitRunIdx,
               passenger: p,
@@ -2477,7 +3138,7 @@
 
       renderer.domElement.addEventListener("pointerup", (ev) => {
         isPointerDown = false;
-        if (!downXY) return;
+        if (!downXY || !buildings.length) return;
         const dragDist = Math.hypot(ev.clientX - downXY[0], ev.clientY - downXY[1]);
         downXY = null;
         if (dragDist > 5) return;
@@ -2487,6 +3148,7 @@
         pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
         raycaster.setFromCamera(pointer, activeCam);
 
+        const { carPickMeshes, paxPickMeshes, meshToPaxRun } = getCurrentPickSets();
         const activePickMeshes = carPickMeshes.slice();
         for (let i = 0; i < paxPickMeshes.length; i++) {
           if (paxPickMeshes[i].count > 0) activePickMeshes.push(paxPickMeshes[i]);
@@ -2501,7 +3163,7 @@
             return;
           }
           const hitPaxRun = meshToPaxRun.get(hitObj);
-          if (hitPaxRun != null) {
+          if (hitPaxRun != null && buildings[hitPaxRun]) {
             const ref = buildings[hitPaxRun].getPaxRef(hits[0].instanceId);
             if (ref && ref.passenger) {
               selectCar(hitPaxRun, ref.passenger.elevatorId, false);
@@ -2512,16 +3174,16 @@
     }
 
     // ---- Topbar Mode Controls & 3-Mode View Switcher ----
-    const btnDestMode = document.getElementById("btn-dest-mode");
-    const btnMorph = document.getElementById("btn-morph");
-    const btnToggleOrtho = document.getElementById("btn-toggle-ortho");
-    const btnCutaway = document.getElementById("btn-cutaway");
-    const btnToggleControls = document.getElementById("btn-toggle-controls");
-    const viewTabBtns = Array.from(document.querySelectorAll("#view-switcher .view-tab"));
-
-    const MODE_TAG_LABELS = isComparison
-      ? { "3d": "Compare · 3D", split: "Compare · Split", dashboard: "Compare · 2D" }
-      : { "3d": "3D Replay", split: "Split View", dashboard: "2D Dashboard" };
+    function getModeTagLabels() {
+      if (state.liveMode) {
+        return isComparison
+          ? { "3d": "Live Compare · 3D", split: "Live Compare", dashboard: "Live Compare · 2D" }
+          : { "3d": "Live Feed · 3D", split: "Live Feed", dashboard: "Live Feed · 2D" };
+      }
+      return isComparison
+        ? { "3d": "Compare · 3D", split: "Compare · Split", dashboard: "Compare · 2D" }
+        : { "3d": "3D Replay", split: "Split View", dashboard: "2D Dashboard" };
+    }
 
     function syncViewToggleUI() {
       if (btnDestMode) {
@@ -2536,10 +3198,15 @@
         btnToggleOrtho.classList.toggle("active", state.isOrtho);
       }
       if (btnMorph) {
+        btnMorph.classList.toggle("collapsed", !canMorph);
         btnMorph.textContent =
           state.targetMorph < 0.5 ? "Morph → 3D Core (M)" : "Morph → Flat Wall (M)";
       }
       if (btnCutaway) {
+        btnCutaway.classList.toggle(
+          "collapsed",
+          isComparison || !primaryRun || primaryRun.numBanks <= 1
+        );
         btnCutaway.textContent = state.cutawayMode ? "Isolate: Cutaway" : "Isolate: Ghost Dim";
         btnCutaway.classList.toggle("active", state.cutawayMode);
       }
@@ -2557,7 +3224,8 @@
         }
       }
       if (brandModeTag) {
-        brandModeTag.textContent = MODE_TAG_LABELS[state.viewMode] || MODE_TAG_LABELS.split;
+        const labels = getModeTagLabels();
+        brandModeTag.textContent = labels[state.viewMode] || labels.split;
       }
     }
 
@@ -2567,17 +3235,7 @@
       syncViewToggleUI();
     }
 
-    if (btnDestMode) {
-      btnDestMode.addEventListener("click", cycleDestMode);
-    }
-
-    if (!canMorph && btnMorph) {
-      btnMorph.classList.add("collapsed");
-    }
-    if ((isComparison || primaryRun.numBanks <= 1) && btnCutaway) {
-      btnCutaway.classList.add("collapsed");
-    }
-    syncViewToggleUI();
+    if (btnDestMode) btnDestMode.addEventListener("click", cycleDestMode);
 
     if (btnToggleControls && appEl) {
       btnToggleControls.addEventListener("click", () => {
@@ -2589,6 +3247,7 @@
 
     if (btnMorph) {
       btnMorph.addEventListener("click", () => {
+        if (!canMorph) return;
         state.targetMorph = state.targetMorph > 0.5 ? 0.0 : 1.0;
         const nextOrtho = state.targetMorph < 0.5;
         frameCamera(nextOrtho ? "front" : "iso", state.isolatedBank, null, false, nextOrtho);
@@ -2607,44 +3266,6 @@
         state.cutawayMode = !state.cutawayMode;
         syncViewToggleUI();
         for (const bldg of buildings) bldg.invalidateGeometry();
-      });
-    }
-
-    // ---- Camera Pins (Built-in + Focus A/B + Dynamic Hotspot + Custom User Pins) ----
-    const btnCamIso = document.getElementById("btn-cam-iso");
-    const btnCamFront = document.getElementById("btn-cam-front");
-    const btnCamFocusA = document.getElementById("btn-cam-focus-a");
-    const btnCamFocusB = document.getElementById("btn-cam-focus-b");
-    const btnCamLobby = document.getElementById("btn-cam-lobby");
-    const btnCamMid = document.getElementById("btn-cam-mid");
-    const btnCamSky = document.getElementById("btn-cam-sky");
-    const btnCamTop = document.getElementById("btn-cam-top");
-    const btnCamCorridor = document.getElementById("btn-cam-corridor");
-    const btnCamHotspot = document.getElementById("btn-cam-hotspot");
-    const btnAddPin = document.getElementById("btn-add-pin");
-    const customPinsEl = document.getElementById("custom-pins");
-
-    if (maxFloors < 10) {
-      if (btnCamMid) btnCamMid.classList.add("collapsed");
-      if (btnCamSky) btnCamSky.classList.add("collapsed");
-    }
-
-    if (btnCamIso) {
-      btnCamIso.addEventListener("click", () => {
-        if (isComparison) focusComparisonRun(-1);
-        else frameCamera(state.isOrtho ? "front" : "iso");
-      });
-    }
-    if (btnCamFront) btnCamFront.addEventListener("click", () => frameCamera("front"));
-    if (btnCamFocusA) btnCamFocusA.addEventListener("click", () => focusComparisonRun(0));
-    if (btnCamFocusB) btnCamFocusB.addEventListener("click", () => focusComparisonRun(1));
-    if (btnCamLobby) btnCamLobby.addEventListener("click", () => frameCamera("lobby"));
-    if (btnCamMid) btnCamMid.addEventListener("click", () => frameCamera("mid"));
-    if (btnCamSky) btnCamSky.addEventListener("click", () => frameCamera("sky"));
-    if (btnCamTop) btnCamTop.addEventListener("click", () => frameCamera("top"));
-    if (btnCamCorridor) {
-      btnCamCorridor.addEventListener("click", () => {
-        frameCamera("corridor", state.isolatedBank, null, false, false);
       });
     }
 
@@ -2668,13 +3289,63 @@
       if (isComparison) {
         focusComparisonRun(hot.runIdx, hot.floor);
       } else {
-        if (primaryRun.numBanks > 1 && state.isolatedBank !== hot.bankId) {
+        if (primaryRun && primaryRun.numBanks > 1 && state.isolatedBank !== hot.bankId) {
           selectBank(hot.bankId, false);
         }
         frameCamera(state.isOrtho ? "front" : "iso", hot.bankId, hot.floor);
       }
     }
-    if (btnCamHotspot) btnCamHotspot.addEventListener("click", jumpToHotspot);
+
+    function bindModeButtons() {
+      const btnCamIso = document.getElementById("btn-cam-iso");
+      const btnCamFront = document.getElementById("btn-cam-front");
+      const btnCamFocusA = document.getElementById("btn-cam-focus-a");
+      const btnCamFocusB = document.getElementById("btn-cam-focus-b");
+      const btnCamLobby = document.getElementById("btn-cam-lobby");
+      const btnCamMid = document.getElementById("btn-cam-mid");
+      const btnCamSky = document.getElementById("btn-cam-sky");
+      const btnCamTop = document.getElementById("btn-cam-top");
+      const btnCamCorridor = document.getElementById("btn-cam-corridor");
+      const btnCamHotspot = document.getElementById("btn-cam-hotspot");
+
+      if (btnCamMid) btnCamMid.classList.toggle("collapsed", maxFloors < 10);
+      if (btnCamSky) btnCamSky.classList.toggle("collapsed", maxFloors < 10);
+
+      addModeListener(btnCamIso, "click", () => {
+        if (isComparison) focusComparisonRun(-1);
+        else frameCamera(state.isOrtho ? "front" : "iso");
+      });
+      addModeListener(btnCamFront, "click", () => frameCamera("front"));
+      addModeListener(btnCamFocusA, "click", () => focusComparisonRun(0));
+      addModeListener(btnCamFocusB, "click", () => focusComparisonRun(1));
+      addModeListener(btnCamLobby, "click", () => frameCamera("lobby"));
+      addModeListener(btnCamMid, "click", () => frameCamera("mid"));
+      addModeListener(btnCamSky, "click", () => frameCamera("sky"));
+      addModeListener(btnCamTop, "click", () => frameCamera("top"));
+      addModeListener(btnCamCorridor, "click", () => {
+        frameCamera("corridor", state.isolatedBank, null, false, false);
+      });
+      addModeListener(btnCamHotspot, "click", jumpToHotspot);
+
+      if (isComparison) {
+        const selectA = document.getElementById("select-run-a");
+        const selectB = document.getElementById("select-run-b");
+        const btnSwap = document.getElementById("btn-swap-runs");
+        addModeListener(selectA, "change", () => {
+          if (selectA && selectA.value) {
+            setComparisonPair(selectA.value, activePairIds[1]);
+          }
+        });
+        addModeListener(selectB, "change", () => {
+          if (selectB && selectB.value) {
+            setComparisonPair(activePairIds[0], selectB.value);
+          }
+        });
+        addModeListener(btnSwap, "click", () => {
+          swapComparisonPair();
+        });
+      }
+    }
 
     function renderCustomPins() {
       if (!customPinsEl) return;
@@ -2740,7 +3411,7 @@
             : state.focusedRun === 1
             ? "B "
             : ""
-          : state.isolatedBank >= 0
+          : state.isolatedBank >= 0 && primaryRun && primaryRun.banks[state.isolatedBank]
           ? `${primaryRun.banks[state.isolatedBank].short} `
           : "";
         const label = `P${state.nextPinNum} · ${tag}F${approxFloor}`;
@@ -2761,13 +3432,8 @@
     }
 
     // ---- Left Floor Heatmap Rail ----
-    const floorHeatCanvas = document.getElementById("floor-heat-canvas");
-    const floorHoverTip = document.getElementById("floor-hover-tip");
-    const railScratchCol = new THREE.Color();
-    let hoveredFloor = -1;
-
     function drawFloorRail() {
-      if (!floorHeatCanvas || floorHeatCanvas.offsetParent === null) return;
+      if (!floorHeatCanvas || floorHeatCanvas.offsetParent === null || !buildings.length) return;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = floorHeatCanvas.clientWidth;
       const h = floorHeatCanvas.clientHeight;
@@ -2787,7 +3453,7 @@
       const rowH = h / maxFloors;
       const labelEvery = maxFloors <= 12 ? 1 : maxFloors <= 30 ? 5 : 10;
 
-      if (isComparison) {
+      if (isComparison && buildings.length >= 2) {
         const bA = buildings[0];
         const bB = buildings[1];
         const colLeft = 16;
@@ -2804,7 +3470,6 @@
           )
         );
 
-        // Subtle center divider between A and B columns
         ctx.fillStyle = "rgba(148, 163, 184, 0.2)";
         ctx.fillRect(colLeft + halfW + 0.5, 0, 1, h);
 
@@ -2887,9 +3552,10 @@
         return Math.max(1, Math.min(maxFloors, Math.floor(frac * maxFloors) + 1));
       };
       floorHeatCanvas.addEventListener("mousemove", (ev) => {
+        if (!buildings.length) return;
         hoveredFloor = floorFromClientY(ev.clientY);
         if (floorHoverTip) {
-          if (isComparison) {
+          if (isComparison && buildings.length >= 2) {
             const cA = hoveredFloor <= runs[0].numFloors ? buildings[0].floorWaitCount[hoveredFloor - 1] : 0;
             const cB = hoveredFloor <= runs[1].numFloors ? buildings[1].floorWaitCount[hoveredFloor - 1] : 0;
             floorHoverTip.textContent = `F${hoveredFloor}\nA:${cA} B:${cB}`;
@@ -2914,74 +3580,75 @@
     }
 
     // ---- Playback Controls ----
-    const btnPlay = document.getElementById("btn-play");
-    const btnStepBack = document.getElementById("btn-step-back");
-    const btnStepFwd = document.getElementById("btn-step-fwd");
-    const scrubber = document.getElementById("scrubber");
-    const speedSelect = document.getElementById("speed-select");
-    const tickReadout = document.getElementById("tick-readout");
-    const countWaiting = document.getElementById("count-waiting");
-    const countOnboard = document.getElementById("count-onboard");
-    const countDelivered = document.getElementById("count-delivered");
-    const fpsChip = document.getElementById("fps-chip");
-
-    scrubber.min = "0";
-    scrubber.max = String(maxTick);
-    scrubber.step = "0.05";
-    scrubber.value = "0";
-    if (maxTick === 0) {
-      scrubber.disabled = true;
-      btnPlay.disabled = true;
-      btnStepBack.disabled = true;
-      btnStepFwd.disabled = true;
-    }
-
     function syncPlayButton() {
-      btnPlay.textContent = state.playing ? "Pause" : "Play";
+      if (btnPlay) btnPlay.textContent = state.playing ? "Pause" : "Play";
     }
-    syncPlayButton();
+
+    function syncScrubberBounds() {
+      if (!scrubber) return;
+      scrubber.min = String(windowStartTick);
+      scrubber.max = String(maxTick);
+      scrubber.step = "0.05";
+      scrubber.value = state.currentTick.toFixed(2);
+      const disabled = maxTick <= windowStartTick;
+      scrubber.disabled = disabled;
+      if (btnPlay) btnPlay.disabled = state.liveMode ? false : disabled;
+      if (btnStepBack) btnStepBack.disabled = disabled;
+      if (btnStepFwd) btnStepFwd.disabled = disabled;
+    }
 
     function setTick(u) {
-      state.currentTick = Math.max(0, Math.min(maxTick, u));
-      scrubber.value = state.currentTick.toFixed(2);
+      state.currentTick = Math.max(windowStartTick, Math.min(maxTick, u));
+      if (scrubber) scrubber.value = state.currentTick.toFixed(2);
     }
 
-    btnPlay.addEventListener("click", () => {
-      if (maxTick === 0) return;
-      if (!state.playing && state.currentTick >= maxTick - 1e-4) {
-        setTick(0);
-      }
-      state.playing = !state.playing;
-      syncPlayButton();
-    });
+    if (btnPlay) {
+      btnPlay.addEventListener("click", () => {
+        if (!state.liveMode && maxTick === 0) return;
+        if (!state.liveMode && !state.playing && state.currentTick >= maxTick - 1e-4) {
+          setTick(windowStartTick);
+        }
+        state.playing = !state.playing;
+        syncPlayButton();
+      });
+    }
 
-    btnStepBack.addEventListener("click", () => {
-      state.playing = false;
-      syncPlayButton();
-      setTick(Math.max(0, Math.floor(state.currentTick - 1e-4)));
-    });
+    if (btnStepBack) {
+      btnStepBack.addEventListener("click", () => {
+        state.playing = false;
+        syncPlayButton();
+        setTick(Math.max(windowStartTick, Math.floor(state.currentTick - 1e-4)));
+      });
+    }
 
-    btnStepFwd.addEventListener("click", () => {
-      state.playing = false;
-      syncPlayButton();
-      setTick(Math.min(maxTick, Math.floor(state.currentTick) + 1));
-    });
+    if (btnStepFwd) {
+      btnStepFwd.addEventListener("click", () => {
+        state.playing = false;
+        syncPlayButton();
+        setTick(Math.min(maxTick, Math.floor(state.currentTick) + 1));
+      });
+    }
 
-    scrubber.addEventListener("input", () => {
-      state.playing = false;
-      syncPlayButton();
-      state.currentTick = Math.max(0, Math.min(maxTick, parseFloat(scrubber.value) || 0));
-    });
+    if (scrubber) {
+      scrubber.addEventListener("input", () => {
+        state.playing = false;
+        syncPlayButton();
+        state.currentTick = Math.max(
+          windowStartTick,
+          Math.min(maxTick, parseFloat(scrubber.value) || windowStartTick)
+        );
+      });
+    }
 
-    speedSelect.addEventListener("change", () => {
-      const val = parseFloat(speedSelect.value);
-      if (Number.isFinite(val) && val > 0) {
-        state.speed = val;
-      }
-    });
+    if (speedSelect) {
+      speedSelect.addEventListener("change", () => {
+        const val = parseFloat(speedSelect.value);
+        if (Number.isFinite(val) && val > 0) {
+          state.speed = val;
+        }
+      });
+    }
 
-    const btnToggleLegend = document.getElementById("btn-toggle-legend");
-    const legendBody = document.getElementById("legend-body");
     if (btnToggleLegend && legendBody) {
       btnToggleLegend.addEventListener("click", () => {
         const collapsed = legendBody.classList.toggle("collapsed");
@@ -3007,38 +3674,6 @@
           force,
         });
       }
-    }
-
-    if (isComparison) {
-      analyticsCtrl = EA.createComparisonController(runs[0], runs[1], {
-        labelA: runLabels[0],
-        labelB: runLabels[1],
-        maxTick,
-        onScrub: (targetTick) => {
-          state.playing = false;
-          syncPlayButton();
-          setTick(targetTick);
-          updateAnalyticsNow(true);
-        },
-        onSelectCar: (runIdx, eid) => {
-          selectCar(runIdx, eid, false);
-        },
-      });
-    } else {
-      analyticsCtrl = EA.createSingleRunController(runs[0], {
-        onScrub: (targetTick) => {
-          state.playing = false;
-          syncPlayButton();
-          setTick(targetTick);
-          updateAnalyticsNow(true);
-        },
-        onSelectBank: (bankId) => {
-          selectBank(bankId, true);
-        },
-        onSelectCar: (eid) => {
-          selectCar(0, eid, false);
-        },
-      });
     }
 
     function handleViewportResize(refitOrtho = false) {
@@ -3108,15 +3743,17 @@
           } else {
             analyticsCtrl.resize("dashboard", state.isolatedBank, state.selectedCar);
           }
-          requestAnimationFrame(() => {
-            if (state.viewMode === "dashboard" && analyticsCtrl) {
-              if (isComparison) {
-                analyticsCtrl.resize("dashboard", state.selectedRun, state.selectedCar);
-              } else {
-                analyticsCtrl.resize("dashboard", state.isolatedBank, state.selectedCar);
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => {
+              if (state.viewMode === "dashboard" && analyticsCtrl) {
+                if (isComparison) {
+                  analyticsCtrl.resize("dashboard", state.selectedRun, state.selectedCar);
+                } else {
+                  analyticsCtrl.resize("dashboard", state.isolatedBank, state.selectedCar);
+                }
               }
-            }
-          });
+            });
+          }
         }
       } else {
         const cameFromOtherWidth = prevMode !== mode;
@@ -3135,27 +3772,29 @@
             state.focusedRun
           );
         }
-        if (renderer) {
+        if (renderer && buildings.length) {
           state.lastUiTick = -1;
           updateSceneAtTick(state.currentTick, performance.now());
           controls.update();
           renderer.render(scene, activeCam);
         }
-        requestAnimationFrame(() => {
-          if (state.viewMode === mode) {
-            handleViewportResize(cameFromOtherWidth);
-            if (hadPendingReframe && renderer) {
-              frameCamera(
-                state.isOrtho ? "front" : "iso",
-                state.isolatedBank,
-                savedFloorFocus,
-                true,
-                null,
-                state.focusedRun
-              );
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            if (state.viewMode === mode) {
+              handleViewportResize(cameFromOtherWidth);
+              if (hadPendingReframe && renderer) {
+                frameCamera(
+                  state.isOrtho ? "front" : "iso",
+                  state.isolatedBank,
+                  savedFloorFocus,
+                  true,
+                  null,
+                  state.focusedRun
+                );
+              }
             }
-          }
-        });
+          });
+        }
       }
     }
 
@@ -3189,23 +3828,24 @@
         setViewMode("dashboard");
       } else if (ev.code === "Space") {
         if (
+          typeof Element !== "undefined" &&
           ev.target instanceof Element &&
           ev.target.closest("button, [role='button'], [role='tab'], a, summary")
         ) {
           return;
         }
         ev.preventDefault();
-        btnPlay.click();
+        if (btnPlay) btnPlay.click();
       } else if (ev.code === "ArrowLeft") {
         ev.preventDefault();
-        btnStepBack.click();
+        if (btnStepBack) btnStepBack.click();
       } else if (ev.code === "ArrowRight") {
         ev.preventDefault();
-        btnStepFwd.click();
+        if (btnStepFwd) btnStepFwd.click();
       } else if (ev.code === "Home") {
         state.playing = false;
         syncPlayButton();
-        setTick(0);
+        setTick(windowStartTick);
       } else if (ev.code === "End") {
         state.playing = false;
         syncPlayButton();
@@ -3240,10 +3880,11 @@
     });
 
     window.addEventListener("resize", () => handleViewportResize(false));
+    let vpObserver = null;
     if (typeof ResizeObserver !== "undefined" && viewport) {
       let lastVpW = viewport.clientWidth;
       let lastVpH = viewport.clientHeight;
-      const vpObserver = new ResizeObserver(() => {
+      vpObserver = new ResizeObserver(() => {
         if (state.viewMode === "dashboard") return;
         const w = viewport.clientWidth;
         const h = viewport.clientHeight;
@@ -3256,15 +3897,772 @@
       vpObserver.observe(viewport);
     }
 
-    // ---- Per-Frame Update ----
-    const followVec = new THREE.Vector3();
-    const metaRunADoneEl = document.getElementById("meta-run-a-done");
-    const metaRunBDoneEl = document.getElementById("meta-run-b-done");
+    // ---- Build Dynamic Sidebar & Top Bank/Focus Pills ----
+    function rebuildSessionUiChrome() {
+      const topPillsEl = document.getElementById("bank-pills");
+      const bankListEl = document.getElementById("bank-list");
+      const rosterEl = document.getElementById("car-roster");
+      const rosterTitle = document.getElementById("roster-title");
+      const rosterHint = document.getElementById("roster-hint");
+      const cmpSidebarRunsEl = document.getElementById("cmp-sidebar-runs");
 
+      if (topPillsEl) {
+        topPillsEl.textContent = "";
+        topPillsEl.classList.remove("empty");
+      }
+      if (bankListEl) {
+        bankListEl.textContent = "";
+        bankListEl.classList.remove("collapsed");
+      }
+      if (rosterEl) {
+        rosterEl.textContent = "";
+        rosterEl.classList.remove("collapsed");
+      }
+      if (cmpSidebarRunsEl) cmpSidebarRunsEl.textContent = "";
+
+      bankPillEls = [];
+      bankCardEls = [];
+      carChipEls = isComparison ? [] : new Array(primaryRun.numElevators);
+      rosterCells = isComparison ? [] : new Array(primaryRun.numElevators);
+      focusPillEls = [];
+      cmpRunCards = [];
+
+      if (isComparison) {
+        const addFocusPill = (label, color, focusIdx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "bank-pill" + (focusIdx === state.focusedRun ? " active" : "");
+          if (color) {
+            const dot = document.createElement("span");
+            dot.className = "bank-dot";
+            dot.style.background = color;
+            btn.appendChild(dot);
+          }
+          btn.appendChild(document.createTextNode(label));
+          addModeListener(btn, "click", () => focusComparisonRun(focusIdx));
+          if (topPillsEl) topPillsEl.appendChild(btn);
+          focusPillEls.push({ focusIdx, el: btn });
+        };
+        addFocusPill("Both Runs", null, -1);
+        addFocusPill("Focus A", EA.RUN_A_HEX, 0);
+        addFocusPill("Focus B", EA.RUN_B_HEX, 1);
+
+        if (cmpSidebarRunsEl) {
+          for (let rIdx = 0; rIdx < 2; rIdx++) {
+            const r = runs[rIdx];
+            const card = document.createElement("div");
+            card.className = `cmp-run-card ${rIdx === 0 ? "run-a" : "run-b"}`;
+
+            const head = document.createElement("div");
+            head.className = "cmp-run-card-head";
+            const nameEl = document.createElement("span");
+            nameEl.className = "cmp-run-card-name";
+            nameEl.textContent = `${rIdx === 0 ? "A" : "B"} · ${runLabels[rIdx]}`;
+            nameEl.title = runLabels[rIdx];
+            const doneBadge = document.createElement("span");
+            doneBadge.className = "run-done-badge collapsed";
+            head.append(nameEl, doneBadge);
+
+            const meta = document.createElement("div");
+            meta.className = "cmp-run-card-meta";
+            const waitSpan = document.createElement("span");
+            waitSpan.textContent = "Wait 0";
+            const rideSpan = document.createElement("span");
+            rideSpan.textContent = "Ride 0";
+            const doneSpan = document.createElement("span");
+            doneSpan.textContent = r.isLive ? "Served 0" : `Done 0/${r.passengers.length}`;
+            meta.append(waitSpan, rideSpan, doneSpan);
+
+            card.append(head, meta);
+            addModeListener(card, "click", () => focusComparisonRun(rIdx));
+            cmpSidebarRunsEl.appendChild(card);
+            cmpRunCards.push({ card, doneBadge, waitSpan, rideSpan, doneSpan });
+          }
+        }
+      } else {
+        const numBanks = primaryRun.numBanks;
+        const banks = primaryRun.banks;
+        const numElevators = primaryRun.numElevators;
+        const numFloors = primaryRun.numFloors;
+        const capacity = primaryRun.capacity;
+        const isSmallBuilding = primaryRun.isSmallBuilding;
+        const isExpressCar = primaryRun.isExpressCar;
+        const servedSets = primaryRun.servedSets;
+
+        if (numBanks > 1 && topPillsEl) {
+          const addTopPill = (label, sub, color, bankId) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "bank-pill" + (bankId === state.isolatedBank ? " active" : "");
+            if (color) {
+              const dot = document.createElement("span");
+              dot.className = "bank-dot";
+              dot.style.background = color;
+              btn.appendChild(dot);
+            }
+            btn.appendChild(document.createTextNode(label));
+            if (sub) {
+              const sp = document.createElement("span");
+              sp.className = "pill-sub";
+              sp.textContent = sub;
+              btn.appendChild(sp);
+            }
+            addModeListener(btn, "click", () => selectBank(bankId));
+            topPillsEl.appendChild(btn);
+            bankPillEls.push({ bankId, el: btn });
+          };
+          addTopPill(`All ${numElevators}`, `F1–${numFloors}`, null, -1);
+          for (let bIdx = 0; bIdx < numBanks; bIdx++) {
+            const b = banks[bIdx];
+            addTopPill(b.short, b.band_label, b.color, bIdx);
+          }
+        } else if (topPillsEl) {
+          topPillsEl.classList.add("empty");
+        }
+
+        if (isSmallBuilding && bankListEl && rosterEl) {
+          bankListEl.classList.add("collapsed");
+          if (rosterTitle) rosterTitle.textContent = `Elevators (${numElevators})`;
+          if (rosterHint) rosterHint.textContent = "Click to follow";
+          for (let e = 0; e < numElevators; e++) {
+            const row = document.createElement("div");
+            row.className = "car-row";
+
+            const swatch = document.createElement("span");
+            swatch.className = "car-swatch";
+            swatch.style.backgroundColor = elevatorAccentHex(e);
+
+            const idSpan = document.createElement("span");
+            idSpan.className = "car-id";
+            idSpan.textContent = isExpressCar[e] ? `E${e}*` : `E${e}`;
+            if (isExpressCar[e]) {
+              idSpan.title = `Express: serves ${servedSets[e].size}/${numFloors} floors`;
+            }
+
+            const floorSpan = document.createElement("span");
+            floorSpan.className = "car-floor";
+            floorSpan.textContent = "F1";
+
+            const loadSpan = document.createElement("span");
+            loadSpan.className = "car-load";
+            loadSpan.textContent = `0/${capacity}`;
+
+            const stateSpan = document.createElement("span");
+            stateSpan.className = "car-state state-IDLE";
+            stateSpan.textContent = "IDLE";
+
+            row.append(swatch, idSpan, floorSpan, loadSpan, stateSpan);
+            addModeListener(row, "click", () => selectCar(0, e, false));
+            rosterEl.appendChild(row);
+            rosterCells[e] = { row, floorSpan, loadSpan, stateSpan };
+          }
+        } else if (bankListEl && rosterEl) {
+          rosterEl.classList.add("collapsed");
+          if (rosterTitle) rosterTitle.textContent = `Banks (${numBanks} · ${numElevators} cars)`;
+          if (rosterHint) rosterHint.textContent = "Click to expand";
+          for (let bIdx = 0; bIdx < numBanks; bIdx++) {
+            const b = banks[bIdx];
+            const card = document.createElement("div");
+            card.className = "bank-card";
+
+            const head = document.createElement("div");
+            head.className = "bank-head";
+
+            const nameWrap = document.createElement("div");
+            nameWrap.className = "bank-name-wrap";
+            const dot = document.createElement("span");
+            dot.className = "bank-dot";
+            dot.style.background = b.color;
+            const nameEl = document.createElement("span");
+            nameEl.className = "bank-name";
+            nameEl.textContent = `${b.short} ${b.name}`;
+            const bandEl = document.createElement("span");
+            bandEl.className = "bank-band";
+            bandEl.textContent = b.band_label;
+            nameWrap.append(dot, nameEl, bandEl);
+
+            const isoBtn = document.createElement("button");
+            isoBtn.type = "button";
+            isoBtn.className = "btn btn-sm";
+            isoBtn.textContent = "Focus";
+            addModeListener(isoBtn, "click", (ev) => {
+              ev.stopPropagation();
+              selectBank(state.isolatedBank === bIdx ? -1 : bIdx);
+            });
+
+            head.append(nameWrap, isoBtn);
+            addModeListener(head, "click", () => card.classList.toggle("expanded"));
+
+            const stats = document.createElement("div");
+            stats.className = "bank-stats";
+            const loadText = document.createElement("span");
+            loadText.textContent = "Load 0%";
+            const meter = document.createElement("div");
+            meter.className = "load-meter";
+            const meterFill = document.createElement("div");
+            meterFill.className = "load-meter-fill";
+            meterFill.style.background = b.color;
+            meter.appendChild(meterFill);
+            const waitText = document.createElement("span");
+            waitText.textContent = "Q 0";
+            stats.append(loadText, meter, waitText);
+
+            const carsWrap = document.createElement("div");
+            carsWrap.className = "bank-cars";
+            for (const eid of b.elevator_ids) {
+              const chip = document.createElement("div");
+              chip.className = "car-chip";
+              const cdot = document.createElement("span");
+              cdot.className = "car-dot";
+              cdot.style.background = "#64748b";
+              const cid = document.createElement("span");
+              cid.textContent = `E${eid}`;
+              const cinfo = document.createElement("span");
+              cinfo.style.color = "#94a3b8";
+              cinfo.textContent = `F1 0/${capacity}`;
+              chip.append(cdot, cid, cinfo);
+              addModeListener(chip, "click", () => selectCar(0, eid, true));
+              carsWrap.appendChild(chip);
+              carChipEls[eid] = { chip, cdot, cinfo };
+            }
+
+            card.append(head, stats, carsWrap);
+            bankListEl.appendChild(card);
+            bankCardEls.push({ card, isoBtn, loadText, meterFill, waitText });
+          }
+        }
+      }
+    }
+
+    // ---- Core Scene & Analytics Mounting ----
+    function mountActiveRuns(nextRuns, nextLabels, nextMetas, opts = {}) {
+      const prevModeComparison = isComparison;
+      const prevCoreBounds = fullCoreBounds;
+      const nextIsComparison = nextRuns.length >= 2;
+      const isLive = Boolean(opts.isLive);
+
+      disposeActiveSceneAndAnalytics();
+      ensureModeDom(nextIsComparison);
+
+      isComparison = nextIsComparison;
+      runs = nextRuns;
+      runLabels = nextLabels;
+      runMetas = nextMetas;
+      state.liveMode = isLive;
+
+      primaryRun = runs[0];
+      maxTick = isComparison
+        ? opts.maxTick != null && !isLive
+          ? opts.maxTick
+          : Math.max(runs[0].maxTick, runs[1].maxTick)
+        : runs[0].maxTick;
+      windowStartTick = isComparison
+        ? Math.min(runs[0].tickOffset || 0, runs[1].tickOffset || 0)
+        : runs[0].tickOffset || 0;
+
+      maxFloors = isComparison
+        ? Math.max(runs[0].numFloors, runs[1].numFloors)
+        : primaryRun.numFloors;
+      primaryFloorHeight = primaryRun.buildingLayout.floor_height;
+      maxBuildingH = isComparison
+        ? Math.max(
+            runs[0].numFloors * runs[0].buildingLayout.floor_height,
+            runs[1].numFloors * runs[1].buildingLayout.floor_height
+          )
+        : primaryRun.numFloors * primaryFloorHeight;
+      canMorph = runs.some((r) => r.numElevators > 4 || r.numBanks > 1);
+
+      if (!canMorph) {
+        state.morph = 1.0;
+        state.targetMorph = 1.0;
+      }
+
+      // Build 1 (single) or 2 (comparison) 100%-instanced building scene instances
+      if (isComparison) {
+        const bA = runs[0].buildingLayout;
+        const bB = runs[1].buildingLayout;
+        const wCoreA = bA.core_bounds.max_x - bA.core_bounds.min_x;
+        const wCoreB = bB.core_bounds.max_x - bB.core_bounds.min_x;
+        const gapCore = Math.max(7.5, Math.max(wCoreA, wCoreB) * 0.24);
+        const totalCoreW = wCoreA + gapCore + wCoreB;
+        const offsetXCoreA = -totalCoreW * 0.5 - bA.core_bounds.min_x;
+        const offsetXCoreB = -totalCoreW * 0.5 + wCoreA + gapCore - bB.core_bounds.min_x;
+
+        const wFlatA = bA.flat_bounds.max_x - bA.flat_bounds.min_x;
+        const wFlatB = bB.flat_bounds.max_x - bB.flat_bounds.min_x;
+        const gapFlat = Math.max(7.5, Math.max(wFlatA, wFlatB) * 0.24);
+        const totalFlatW = wFlatA + gapFlat + wFlatB;
+        const offsetXFlatA = -totalFlatW * 0.5 - bA.flat_bounds.min_x;
+        const offsetXFlatB = -totalFlatW * 0.5 + wFlatA + gapFlat - bB.flat_bounds.min_x;
+
+        buildings = [
+          createBuildingSceneInstance(scene, runs[0], {
+            offsetXFlat: offsetXFlatA,
+            offsetXCore: offsetXCoreA,
+            runTag: "A",
+            runLabel: runLabels[0],
+            runAccent: EA.RUN_A_HEX,
+            globalMaxTick: maxTick,
+            paxCapacity: opts.paxCapacity,
+          }),
+          createBuildingSceneInstance(scene, runs[1], {
+            offsetXFlat: offsetXFlatB,
+            offsetXCore: offsetXCoreB,
+            runTag: "B",
+            runLabel: runLabels[1],
+            runAccent: EA.RUN_B_HEX,
+            globalMaxTick: maxTick,
+            paxCapacity: opts.paxCapacity,
+          }),
+        ];
+      } else {
+        buildings = [
+          createBuildingSceneInstance(scene, runs[0], {
+            offsetXFlat: 0,
+            offsetXCore: 0,
+            globalMaxTick: maxTick,
+            paxCapacity: opts.paxCapacity,
+          }),
+        ];
+      }
+
+      fullFlatBounds = isComparison
+        ? unionBounds(buildings[0].getWorldBounds(-1, 0), buildings[1].getWorldBounds(-1, 0))
+        : buildings[0].getWorldBounds(-1, 0);
+      fullCoreBounds = isComparison
+        ? unionBounds(buildings[0].getWorldBounds(-1, 1), buildings[1].getWorldBounds(-1, 1))
+        : buildings[0].getWorldBounds(-1, 1);
+
+      maxSpan = Math.max(
+        maxBuildingH,
+        fullFlatBounds.max_x - fullFlatBounds.min_x,
+        fullCoreBounds.max_x - fullCoreBounds.min_x
+      );
+      perspCam.far = Math.max(2500, maxSpan * 18);
+      perspCam.updateProjectionMatrix();
+      orthoCam.near = -Math.max(1500, maxSpan * 8);
+      orthoCam.far = Math.max(2500, maxSpan * 18);
+      orthoCam.updateProjectionMatrix();
+
+      // Selection & filter state reset cleanly when incompatible
+      state.selectedRun = -1;
+      state.selectedCar = -1;
+      state.followCar = false;
+      state.cameraFly = null;
+      state.lastUiTick = -1;
+      if (selCarPill) selCarPill.classList.remove("visible");
+      if (selCarStops) {
+        selCarStops.textContent = "";
+        selCarStops.classList.add("collapsed");
+      }
+      if (isComparison) {
+        state.isolatedBank = -1;
+        if (prevModeComparison !== isComparison) state.focusedRun = -1;
+      } else {
+        state.focusedRun = -1;
+        if (state.isolatedBank >= primaryRun.numBanks) state.isolatedBank = -1;
+      }
+      if (opts.viewMode && (opts.viewMode === "3d" || opts.viewMode === "split" || opts.viewMode === "dashboard")) {
+        if (renderer || opts.viewMode === "dashboard") {
+          state.viewMode = opts.viewMode;
+          if (appEl) appEl.dataset.viewMode = state.viewMode;
+        }
+      }
+      if (opts.isOrtho != null) {
+        state.isOrtho = Boolean(opts.isOrtho);
+      }
+      if (opts.speed != null && Number.isFinite(opts.speed) && opts.speed > 0) {
+        state.speed = opts.speed;
+      }
+      if (opts.destMode && DEST_MODES.includes(opts.destMode)) {
+        state.destMode = opts.destMode;
+      }
+
+      if (opts.preserveTick) {
+        state.currentTick = Math.max(windowStartTick, Math.min(maxTick, state.currentTick));
+      } else if (opts.startTick != null) {
+        state.currentTick = Math.max(windowStartTick, Math.min(maxTick, opts.startTick));
+      } else {
+        state.currentTick = windowStartTick;
+      }
+      state.liveTargetTick = state.currentTick;
+
+      if (isLive) {
+        state.playing = opts.autoplay != null ? Boolean(opts.autoplay) : true;
+      } else if (opts.preservePlaying) {
+        state.playing = state.playing && maxTick > windowStartTick;
+      } else if (opts.autoplay != null) {
+        state.playing = Boolean(opts.autoplay) && maxTick > windowStartTick;
+      } else {
+        state.playing = maxTick > windowStartTick;
+      }
+
+      updateTopbarMetadata();
+      rebuildSessionUiChrome();
+      bindModeButtons();
+      syncViewToggleUI();
+      syncFollowButton();
+      syncScrubberBounds();
+      syncPlayButton();
+      syncPerpetualBadge();
+
+      if (isComparison) {
+        analyticsCtrl = EA.createComparisonController(runs[0], runs[1], {
+          labelA: runLabels[0],
+          labelB: runLabels[1],
+          maxTick: isLive ? null : maxTick,
+          onScrub: (targetTick) => {
+            state.playing = false;
+            syncPlayButton();
+            setTick(targetTick);
+            updateAnalyticsNow(true);
+          },
+          onSelectCar: (runIdx, eid) => {
+            selectCar(runIdx, eid, false);
+          },
+        });
+      } else {
+        analyticsCtrl = EA.createSingleRunController(runs[0], {
+          onScrub: (targetTick) => {
+            state.playing = false;
+            syncPlayButton();
+            setTick(targetTick);
+            updateAnalyticsNow(true);
+          },
+          onSelectBank: (bankId) => {
+            selectBank(bankId, true);
+          },
+          onSelectCar: (eid) => {
+            selectCar(0, eid, false);
+          },
+        });
+      }
+
+      const canPreservePose =
+        Boolean(opts.preserveCameraPose) &&
+        prevModeComparison === isComparison &&
+        boundsApproximatelyEqual(prevCoreBounds, fullCoreBounds);
+
+      if (renderer && state.viewMode !== "dashboard") {
+        if (!canPreservePose) {
+          frameCamera(
+            state.isOrtho ? "front" : "iso",
+            state.isolatedBank,
+            null,
+            true,
+            state.isOrtho,
+            state.focusedRun
+          );
+        }
+        updateSceneAtTick(state.currentTick, performance.now());
+        controls.update();
+        renderer.render(scene, activeCam);
+      } else if (renderer && !canPreservePose) {
+        state.pendingCameraReframe = true;
+      }
+      updateAnalyticsNow(true);
+      if (!renderer || state.viewMode === "dashboard") {
+        syncDashboardFooterCounts(state.currentTick);
+      }
+    }
+
+    // ---- Public Programmatic Controller Methods ----
+    function resolveCatalogEntry(selector) {
+      if (typeof selector === "number" && Number.isInteger(selector)) {
+        if (selector >= 0 && selector < allComparisonRuns.length) {
+          return allComparisonRuns[selector];
+        }
+        return null;
+      }
+      if (typeof selector === "string") {
+        for (let i = 0; i < allComparisonRuns.length; i++) {
+          if (allComparisonRuns[i].id === selector) return allComparisonRuns[i];
+        }
+        for (let i = 0; i < allComparisonRuns.length; i++) {
+          if (allComparisonRuns[i].label === selector) return allComparisonRuns[i];
+        }
+      }
+      return null;
+    }
+
+    function ensureCatalogRunPrepared(entry) {
+      if (!entry.runData) {
+        entry.runData = EA.prepareRunData(
+          entry.event_log,
+          entry.building_layout,
+          entry.layout
+        );
+      }
+      return entry.runData;
+    }
+
+    function loadPayload(payload, options = {}) {
+      if (!payload || typeof payload !== "object") {
+        throw new Error("loadPayload requires a valid payload object");
+      }
+      const nextIsComparison =
+        payload.mode === "comparison" || (Array.isArray(payload.runs) && payload.runs.length >= 2);
+
+      if (nextIsComparison) {
+        if (!Array.isArray(payload.runs) || payload.runs.length < 2) {
+          throw new Error("Comparison payload requires at least 2 runs");
+        }
+        allComparisonRuns = payload.runs.map((r, idx) => {
+          const norm = normalizeSingleEntry(r, false);
+          if (!r.id) norm.id = `run_${idx}`;
+          norm.runData = null;
+          return norm;
+        });
+
+        let entryA = allComparisonRuns[0];
+        let entryB = allComparisonRuns[1];
+        if (Array.isArray(payload.active_pair) && payload.active_pair.length === 2) {
+          const foundA = resolveCatalogEntry(payload.active_pair[0]);
+          const foundB = resolveCatalogEntry(payload.active_pair[1]);
+          if (foundA) entryA = foundA;
+          if (foundB) entryB = foundB;
+        }
+        activePairIds = [entryA.id, entryB.id];
+
+        const runA = ensureCatalogRunPrepared(entryA);
+        const runB = ensureCatalogRunPrepared(entryB);
+        const computedMax =
+          allComparisonRuns.length === 2 && payload.max_tick != null
+            ? payload.max_tick
+            : Math.max(runA.maxTick, runB.maxTick);
+
+        mountActiveRuns([runA, runB], [entryA.label, entryB.label], [entryA.meta, entryB.meta], {
+          ...options,
+          isLive: false,
+          maxTick: computedMax,
+        });
+      } else {
+        allComparisonRuns = [];
+        activePairIds = [];
+        const norm = normalizeSingleEntry(payload, false);
+        const runData = EA.prepareRunData(norm.event_log, norm.building_layout, norm.layout);
+        mountActiveRuns([runData], [null], [norm.meta], {
+          ...options,
+          isLive: false,
+        });
+      }
+      return getState();
+    }
+
+    function setComparisonPair(runIdA, runIdB, options = {}) {
+      if (!isComparison || allComparisonRuns.length < 2) {
+        throw new Error("setComparisonPair requires an active comparison payload with at least 2 runs");
+      }
+      const entryA = resolveCatalogEntry(runIdA);
+      const entryB = resolveCatalogEntry(runIdB);
+      if (!entryA) throw new Error(`Unknown Run A selector: ${String(runIdA)}`);
+      if (!entryB) throw new Error(`Unknown Run B selector: ${String(runIdB)}`);
+
+      activePairIds = [entryA.id, entryB.id];
+      const runA = ensureCatalogRunPrepared(entryA);
+      const runB = ensureCatalogRunPrepared(entryB);
+
+      mountActiveRuns([runA, runB], [entryA.label, entryB.label], [entryA.meta, entryB.meta], {
+        preserveCameraPose: options.preserveCameraPose !== false,
+        preserveTick: options.preserveTick !== false,
+        preservePlaying: options.preservePlaying !== false,
+        ...options,
+        isLive: false,
+        maxTick: Math.max(runA.maxTick, runB.maxTick),
+      });
+
+      return {
+        runIdA: entryA.id,
+        runIdB: entryB.id,
+        labelA: entryA.label,
+        labelB: entryB.label,
+        maxTick,
+      };
+    }
+
+    function swapComparisonPair(options = {}) {
+      if (!isComparison || activePairIds.length < 2) {
+        throw new Error("swapComparisonPair requires an active comparison pair");
+      }
+      return setComparisonPair(activePairIds[1], activePairIds[0], options);
+    }
+
+    function resetLive(initPayload, options = {}) {
+      if (!initPayload || typeof initPayload !== "object") {
+        throw new Error("resetLive requires an initPayload object");
+      }
+      const windowTicks = Math.max(
+        10,
+        Math.floor(options.windowTicks || initPayload.window_ticks || 300)
+      );
+      state.liveWindowTicks = windowTicks;
+      const paxCapacity = options.paxCapacity || initPayload.max_pax_capacity || undefined;
+      const nextIsComparison =
+        initPayload.mode === "comparison" ||
+        (Array.isArray(initPayload.runs) && initPayload.runs.length >= 2);
+
+      if (nextIsComparison) {
+        if (!Array.isArray(initPayload.runs) || initPayload.runs.length < 2) {
+          throw new Error("Comparison live initPayload requires at least 2 runs");
+        }
+        const normA = normalizeSingleEntry(initPayload.runs[0], true);
+        const normB = normalizeSingleEntry(initPayload.runs[1], true);
+        if (!initPayload.runs[0].id) normA.id = "a";
+        if (!initPayload.runs[1].id) normB.id = "b";
+
+        const liveRunA = EA.createLiveRunData(normA.event_log, normA.building_layout, normA.layout, {
+          windowTicks,
+        });
+        const liveRunB = EA.createLiveRunData(normB.event_log, normB.building_layout, normB.layout, {
+          windowTicks,
+        });
+        normA.runData = liveRunA;
+        normB.runData = liveRunB;
+        allComparisonRuns = [normA, normB];
+        activePairIds = [normA.id, normB.id];
+
+        mountActiveRuns([liveRunA, liveRunB], [normA.label, normB.label], [normA.meta, normB.meta], {
+          ...options,
+          isLive: true,
+          paxCapacity,
+        });
+      } else {
+        allComparisonRuns = [];
+        activePairIds = [];
+        const norm = normalizeSingleEntry(initPayload, true);
+        const liveRun = EA.createLiveRunData(norm.event_log, norm.building_layout, norm.layout, {
+          windowTicks,
+        });
+        mountActiveRuns([liveRun], [null], [norm.meta], {
+          ...options,
+          isLive: true,
+          paxCapacity,
+        });
+      }
+      return getState();
+    }
+
+    function appendLiveTick(frame, options = {}) {
+      if (!state.liveMode || runs.length === 0) {
+        throw new Error("appendLiveTick requires an active live session (call resetLive first)");
+      }
+      if (!frame || typeof frame !== "object") {
+        throw new Error("appendLiveTick requires a tick frame object");
+      }
+
+      let hadNewRejected = false;
+      if (isComparison && runs.length >= 2) {
+        let frameA = null;
+        let frameB = null;
+        if (Array.isArray(frame.runs) && frame.runs.length >= 2) {
+          frameA = frame.runs[0];
+          frameB = frame.runs[1];
+        } else if (frame.runs && typeof frame.runs === "object") {
+          frameA = frame.runs[activePairIds[0]] || frame.runs.a || null;
+          frameB = frame.runs[activePairIds[1]] || frame.runs.b || null;
+        } else {
+          frameA = frame.a || null;
+          frameB = frame.b || null;
+        }
+        if (!frameA || !frameB) {
+          throw new Error("Comparison appendLiveTick frame must provide { a, b } or { runs: [a, b] }");
+        }
+        if ((frameA.rejected && frameA.rejected.length) || (frameB.rejected && frameB.rejected.length)) {
+          hadNewRejected = true;
+        }
+        EA.appendLiveTick(runs[0], frameA);
+        EA.appendLiveTick(runs[1], frameB);
+        maxTick = Math.max(runs[0].maxTick, runs[1].maxTick);
+        windowStartTick = Math.min(runs[0].tickOffset || 0, runs[1].tickOffset || 0);
+      } else {
+        const singleFrame = frame.run && typeof frame.run === "object" ? frame.run : frame;
+        if (singleFrame.rejected && singleFrame.rejected.length) {
+          hadNewRejected = true;
+        }
+        EA.appendLiveTick(runs[0], singleFrame);
+        maxTick = runs[0].maxTick;
+        windowStartTick = runs[0].tickOffset || 0;
+      }
+
+      if (hadNewRejected) {
+        updateRejectedBadge();
+      }
+
+      state.liveTargetTick = maxTick;
+      const shouldSmooth = Boolean(state.rafActive && options.immediate !== true && state.playing);
+      if (!shouldSmooth || state.currentTick < windowStartTick) {
+        state.currentTick = maxTick;
+      } else if (maxTick - state.currentTick > 2.0) {
+        state.currentTick = maxTick - 1.0;
+      }
+
+      syncScrubberBounds();
+      syncPerpetualBadge();
+
+      if (renderer && state.viewMode !== "dashboard" && (!shouldSmooth || options.immediate)) {
+        updateSceneAtTick(state.currentTick, performance.now());
+        controls.update();
+        renderer.render(scene, activeCam);
+      }
+      if (analyticsCtrl && state.viewMode !== "3d") {
+        updateAnalyticsNow(true);
+      }
+      if (!renderer || state.viewMode === "dashboard") {
+        syncDashboardFooterCounts(state.currentTick);
+      }
+
+      return getState();
+    }
+
+    function getState() {
+      const rejectedCount = isComparison && runs.length >= 2
+        ? { a: runs[0].rejected.length, b: runs[1].rejected.length }
+        : primaryRun
+        ? primaryRun.rejected.length
+        : 0;
+      return {
+        mode: isComparison ? "comparison" : "single",
+        liveMode: state.liveMode,
+        viewMode: state.viewMode,
+        currentTick: state.currentTick,
+        maxTick,
+        windowStartTick,
+        playing: state.playing,
+        speed: state.speed,
+        morph: state.morph,
+        targetMorph: state.targetMorph,
+        isOrtho: state.isOrtho,
+        destMode: state.destMode,
+        activePair: isComparison ? activePairIds.slice() : null,
+        availableRuns: isComparison
+          ? allComparisonRuns.map((r) => ({ id: r.id, label: r.label }))
+          : [],
+        liveCounters: getLiveCounters(),
+        rejectedCount,
+      };
+    }
+
+    function dispose() {
+      disposed = true;
+      if (rafId != null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (vpObserver && typeof vpObserver.disconnect === "function") {
+        vpObserver.disconnect();
+      }
+      disposeActiveSceneAndAnalytics();
+      if (controls && typeof controls.dispose === "function") controls.dispose();
+      if (renderer && typeof renderer.dispose === "function") renderer.dispose();
+    }
+
+    // ---- Per-Frame Update ----
     function syncComparisonDoneBadges(u) {
-      if (!isComparison) return;
-      const doneA = u > runs[0].maxTick + 1e-4;
-      const doneB = u > runs[1].maxTick + 1e-4;
+      if (!isComparison || runs.length < 2) return;
+      const doneA = !state.liveMode && u > runs[0].maxTick + 1e-4;
+      const doneB = !state.liveMode && u > runs[1].maxTick + 1e-4;
+      const metaRunADoneEl = document.getElementById("meta-run-a-done");
+      const metaRunBDoneEl = document.getElementById("meta-run-b-done");
       if (metaRunADoneEl) {
         metaRunADoneEl.classList.toggle("collapsed", !doneA);
         if (doneA) metaRunADoneEl.textContent = `Done @ t${runs[0].maxTick}`;
@@ -3284,7 +4682,8 @@
     }
 
     function updateSceneAtTick(u, nowMs) {
-      const tGlobal = Math.min(maxTick, Math.floor(u));
+      if (!buildings.length) return;
+      const tGlobal = Math.max(windowStartTick, Math.min(maxTick, Math.floor(u)));
       const tickChanged = state.lastUiTick !== tGlobal;
 
       const results = [];
@@ -3352,31 +4751,63 @@
         results.push(res);
       }
 
-      tickReadout.textContent = `Tick ${tGlobal} / ${maxTick}`;
-      if (isComparison) {
+      if (tickReadout) {
+        tickReadout.textContent = state.liveMode
+          ? `LIVE · Tick ${tGlobal}`
+          : `Tick ${tGlobal} / ${maxTick}`;
+      }
+      if (isComparison && results.length >= 2) {
         const rA = results[0];
         const rB = results[1];
-        countWaiting.textContent = `${rA.waitingTotal} | ${rB.waitingTotal}`;
-        countOnboard.textContent = `${rA.onboardTotal} | ${rB.onboardTotal}`;
-        countDelivered.textContent = `${rA.deliveredTotal}/${runs[0].passengers.length} | ${rB.deliveredTotal}/${runs[1].passengers.length}`;
+        if (state.liveMode) {
+          const lmA = runs[0].liveMetrics || {};
+          const lmB = runs[1].liveMetrics || {};
+          if (countWaiting) {
+            countWaiting.textContent = `${lmA.active_waiting ?? rA.waitingTotal} | ${lmB.active_waiting ?? rB.waitingTotal}`;
+          }
+          if (countOnboard) {
+            countOnboard.textContent = `${lmA.active_riding ?? rA.onboardTotal} | ${lmB.active_riding ?? rB.onboardTotal}`;
+          }
+          if (countDelivered) {
+            countDelivered.textContent = `${lmA.total_delivered ?? rA.deliveredTotal} | ${lmB.total_delivered ?? rB.deliveredTotal}`;
+          }
+        } else {
+          if (countWaiting) countWaiting.textContent = `${rA.waitingTotal} | ${rB.waitingTotal}`;
+          if (countOnboard) countOnboard.textContent = `${rA.onboardTotal} | ${rB.onboardTotal}`;
+          if (countDelivered) {
+            countDelivered.textContent = `${rA.deliveredTotal}/${runs[0].passengers.length} | ${rB.deliveredTotal}/${runs[1].passengers.length}`;
+          }
+        }
         syncComparisonDoneBadges(u);
-      } else {
+      } else if (results.length >= 1) {
         const r0 = results[0];
-        countWaiting.textContent = String(r0.waitingTotal);
-        countOnboard.textContent = String(r0.onboardTotal);
-        countDelivered.textContent = `${r0.deliveredTotal}/${primaryRun.passengers.length}`;
+        if (state.liveMode && primaryRun.liveMetrics) {
+          const lm = primaryRun.liveMetrics;
+          if (countWaiting) countWaiting.textContent = String(lm.active_waiting ?? r0.waitingTotal);
+          if (countOnboard) countOnboard.textContent = String(lm.active_riding ?? r0.onboardTotal);
+          if (countDelivered) countDelivered.textContent = String(lm.total_delivered ?? r0.deliveredTotal);
+        } else {
+          if (countWaiting) countWaiting.textContent = String(r0.waitingTotal);
+          if (countOnboard) countOnboard.textContent = String(r0.onboardTotal);
+          if (countDelivered) countDelivered.textContent = `${r0.deliveredTotal}/${primaryRun.passengers.length}`;
+        }
       }
 
       if (tickChanged) {
         state.lastUiTick = tGlobal;
+        const btnCamHotspot = document.getElementById("btn-cam-hotspot");
         if (isComparison) {
           for (let rIdx = 0; rIdx < 2; rIdx++) {
             const card = cmpRunCards[rIdx];
             const res = results[rIdx];
-            if (card) {
-              card.waitSpan.textContent = `Wait ${res.waitingTotal}`;
-              card.rideSpan.textContent = `Ride ${res.onboardTotal}`;
-              card.doneSpan.textContent = `Done ${res.deliveredTotal}/${runs[rIdx].passengers.length}`;
+            const r = runs[rIdx];
+            if (card && res) {
+              const lm = r.isLive ? r.liveMetrics : null;
+              card.waitSpan.textContent = `Wait ${lm ? lm.active_waiting : res.waitingTotal}`;
+              card.rideSpan.textContent = `Ride ${lm ? lm.active_riding : res.onboardTotal}`;
+              card.doneSpan.textContent = r.isLive
+                ? `Served ${lm ? lm.total_delivered : res.deliveredTotal}`
+                : `Done ${res.deliveredTotal}/${r.passengers.length}`;
             }
           }
           const hot = findBestHotspot();
@@ -3413,44 +4844,73 @@
       }
     }
 
-    // Initial framing & render
-    if (renderer && state.viewMode !== "dashboard") {
-      frameCamera("iso", -1, null, true);
-      updateSceneAtTick(0, 0);
-      controls.update();
-      renderer.render(scene, activeCam);
-    }
-    updateAnalyticsNow(true);
-
     function syncDashboardFooterCounts(u) {
-      const t0 = Math.min(maxTick, Math.floor(u));
-      tickReadout.textContent = `Tick ${t0} / ${maxTick}`;
-      if (isComparison) {
+      const t0 = Math.max(windowStartTick, Math.min(maxTick, Math.floor(u)));
+      if (tickReadout) {
+        tickReadout.textContent = state.liveMode ? `LIVE · Tick ${t0}` : `Tick ${t0} / ${maxTick}`;
+      }
+      if (isComparison && runs.length >= 2) {
         const snaps = analyticsCtrl ? analyticsCtrl.getLatestSnapshots() : null;
         if (snaps && snaps.snapA && snaps.snapB) {
-          countWaiting.textContent = `${snaps.snapA.globalWaiting} | ${snaps.snapB.globalWaiting}`;
-          countOnboard.textContent = `${snaps.snapA.globalRiding} | ${snaps.snapB.globalRiding}`;
-          countDelivered.textContent = `${snaps.snapA.globalDelivered}/${runs[0].passengers.length} | ${snaps.snapB.globalDelivered}/${runs[1].passengers.length}`;
+          if (countWaiting) {
+            countWaiting.textContent = `${snaps.snapA.globalWaiting} | ${snaps.snapB.globalWaiting}`;
+          }
+          if (countOnboard) {
+            countOnboard.textContent = `${snaps.snapA.globalRiding} | ${snaps.snapB.globalRiding}`;
+          }
+          if (countDelivered) {
+            countDelivered.textContent = state.liveMode
+              ? `${snaps.snapA.globalDelivered} | ${snaps.snapB.globalDelivered}`
+              : `${snaps.snapA.globalDelivered}/${runs[0].passengers.length} | ${snaps.snapB.globalDelivered}/${runs[1].passengers.length}`;
+          }
         }
         syncComparisonDoneBadges(u);
-      } else {
+      } else if (primaryRun) {
         const snap = analyticsCtrl ? analyticsCtrl.getLatestSnapshot() : null;
         if (snap) {
-          countWaiting.textContent = String(snap.globalWaiting);
-          countOnboard.textContent = String(snap.globalRiding);
-          countDelivered.textContent = `${snap.globalDelivered}/${primaryRun.passengers.length}`;
+          if (countWaiting) countWaiting.textContent = String(snap.globalWaiting);
+          if (countOnboard) countOnboard.textContent = String(snap.globalRiding);
+          if (countDelivered) {
+            countDelivered.textContent = state.liveMode
+              ? String(snap.globalDelivered)
+              : `${snap.globalDelivered}/${primaryRun.passengers.length}`;
+          }
         }
       }
     }
 
+    // Expose programmatic runtime controller on window
+    const controllerApi = {
+      loadPayload,
+      resetLive,
+      appendLiveTick,
+      setComparisonPair,
+      swapComparisonPair,
+      setViewMode,
+      getState,
+      dispose,
+    };
+    window.ElevatorBusViewer = controllerApi;
+
+    // Load initial embedded payload
+    loadPayload(initialPayload);
+
     function animate(nowMs) {
-      requestAnimationFrame(animate);
+      if (disposed) return;
+      state.rafActive = true;
+      rafId = requestAnimationFrame(animate);
 
       const render3D = Boolean(renderer && state.viewMode !== "dashboard");
 
       if (state.lastTimestamp !== null) {
         const dtSec = Math.min(0.1, (nowMs - state.lastTimestamp) * 0.001);
-        if (state.playing && maxTick > 0) {
+        if (state.liveMode) {
+          if (state.playing && state.currentTick < state.liveTargetTick) {
+            const gap = state.liveTargetTick - state.currentTick;
+            const step = Math.min(gap, dtSec * Math.max(state.speed, gap * 4.5));
+            setTick(state.currentTick + step);
+          }
+        } else if (state.playing && maxTick > windowStartTick) {
           const nextTick = state.currentTick + dtSec * state.speed;
           if (nextTick >= maxTick) {
             setTick(maxTick);
@@ -3476,7 +4936,9 @@
             activeCam.position.lerpVectors(cf.startPos, cf.endPos, ease);
             controls.target.lerpVectors(cf.startTarget, cf.endTarget, ease);
             if (state.isOrtho) {
-              const asp = Math.max(0.25, viewport.clientWidth / Math.max(1, viewport.clientHeight));
+              const vpW = viewport ? viewport.clientWidth : 800;
+              const vpH = viewport ? viewport.clientHeight : 600;
+              const asp = Math.max(0.25, vpW / Math.max(1, vpH));
               const hh = cf.startHalfH + (cf.endHalfH - cf.startHalfH) * ease;
               orthoCam.left = -hh * asp;
               orthoCam.right = hh * asp;
@@ -3521,12 +4983,18 @@
       }
     }
 
-    requestAnimationFrame(animate);
+    if (typeof requestAnimationFrame === "function") {
+      rafId = requestAnimationFrame(animate);
+    }
+
+    return controllerApi;
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", initViewer, { once: true });
-  } else {
-    initViewer();
+  if (typeof document !== "undefined") {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", initViewer, { once: true });
+    } else {
+      initViewer();
+    }
   }
 })();

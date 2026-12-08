@@ -13,10 +13,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from elevator_bus.comparison import ComparisonResult, ComparisonRun
 from elevator_bus.io import write_text
 from elevator_bus.models import EventLog
 
 _ASSETS_DIR = Path(__file__).resolve().parent / "viewer_assets"
+_RUN_ID_INVALID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _PAYLOAD_SCRIPT_RE = re.compile(
     r'<script\s+id="elevator-bus-data"\s+type="application/json">(.*?)</script>',
     re.DOTALL,
@@ -661,7 +663,29 @@ def compute_building_layout(
     )
 
 
-def build_viewer_payload(event_log: EventLog) -> dict[str, Any]:
+def _build_meta_dict(
+    *,
+    banking_mode: str | None = None,
+    fairness_weight: float | None = None,
+    fairness_exponent: float | None = None,
+) -> dict[str, Any] | None:
+    meta: dict[str, Any] = {}
+    if banking_mode is not None:
+        meta["banking_mode"] = banking_mode
+    if fairness_weight is not None:
+        meta["fairness_weight"] = fairness_weight
+    if fairness_exponent is not None:
+        meta["fairness_exponent"] = fairness_exponent
+    return meta or None
+
+
+def build_viewer_payload(
+    event_log: EventLog,
+    *,
+    banking_mode: str | None = None,
+    fairness_weight: float | None = None,
+    fairness_exponent: float | None = None,
+) -> dict[str, Any]:
     """Build the JSON-serializable viewer payload purely from an EventLog."""
     if not event_log.ticks:
         raise ValueError("EventLog must contain at least one tick snapshot")
@@ -672,19 +696,29 @@ def build_viewer_payload(event_log: EventLog) -> dict[str, Any]:
         cfg.num_floors,
         cfg.served_floors,
     )
-    return {
+    payload: dict[str, Any] = {
         "schema_version": 1,
         "mode": "single",
         "event_log": event_log.to_dict(),
         "layout": layout.to_dict(),
         "building_layout": building_layout.to_dict(),
     }
+    meta = _build_meta_dict(
+        banking_mode=banking_mode,
+        fairness_weight=fairness_weight,
+        fairness_exponent=fairness_exponent,
+    )
+    if meta is not None:
+        payload["meta"] = meta
+    return payload
 
 
 def _build_comparison_run_entry(
     run_id: str,
     label: str,
     event_log: EventLog,
+    *,
+    meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cfg = event_log.config
     layout = compute_shaft_layout(cfg.num_elevators, cfg.num_floors)
@@ -693,7 +727,7 @@ def _build_comparison_run_entry(
         cfg.num_floors,
         cfg.served_floors,
     )
-    return {
+    entry: dict[str, Any] = {
         "id": run_id,
         "label": label,
         "event_log": event_log.to_dict(),
@@ -701,6 +735,9 @@ def _build_comparison_run_entry(
         "building_layout": building_layout.to_dict(),
         "max_tick": len(event_log.ticks) - 1,
     }
+    if meta:
+        entry["meta"] = meta
+    return entry
 
 
 def build_comparison_viewer_payload(
@@ -733,6 +770,145 @@ def build_comparison_viewer_payload(
         "mode": "comparison",
         "max_tick": max_tick,
         "runs": [run_a, run_b],
+    }
+
+
+def _make_unique_run_id(label: str, used_lower: set[str], fallback_index: int) -> str:
+    cleaned = _RUN_ID_INVALID_RE.sub("_", label).strip("._-")
+    if not cleaned:
+        cleaned = f"run_{fallback_index}"
+    candidate = cleaned
+    suffix = 2
+    while candidate.lower() in used_lower:
+        candidate = f"{cleaned}_{suffix}"
+        suffix += 1
+    used_lower.add(candidate.lower())
+    return candidate
+
+
+def _make_unique_display_label(base: str, used: set[str]) -> str:
+    if base not in used:
+        used.add(base)
+        return base
+    idx = 2
+    while f"{base} ({idx})" in used:
+        idx += 1
+    candidate = f"{base} ({idx})"
+    used.add(candidate)
+    return candidate
+
+
+def _normalize_multi_comparison_runs(
+    runs: ComparisonResult | Sequence[ComparisonRun | tuple[str, EventLog] | EventLog],
+) -> list[tuple[str, EventLog, dict[str, Any] | None]]:
+    if isinstance(runs, ComparisonResult):
+        raw_items: Sequence[Any] = runs.runs
+    elif isinstance(runs, (str, bytes)) or not isinstance(runs, Sequence):
+        raise TypeError(
+            "runs must be a ComparisonResult or a sequence of ComparisonRun, (label, EventLog), or EventLog"
+        )
+    else:
+        raw_items = runs
+
+    if len(raw_items) < 2:
+        raise ValueError(f"multi-comparison viewer requires at least 2 runs, got {len(raw_items)}")
+
+    normalized: list[tuple[str, EventLog, dict[str, Any] | None]] = []
+    for idx, item in enumerate(raw_items):
+        if isinstance(item, ComparisonRun):
+            label = item.label.strip() or f"{item.dispatcher_name} / {item.idle_policy_name}"
+            meta = _build_meta_dict(
+                banking_mode=item.banking_mode,
+                fairness_weight=item.fairness_weight,
+                fairness_exponent=item.fairness_exponent,
+            )
+            event_log = item.event_log
+        elif isinstance(item, EventLog):
+            label = f"{item.dispatcher_name} / {item.idle_policy_name}"
+            meta = None
+            event_log = item
+        elif (
+            isinstance(item, tuple)
+            and len(item) == 2
+            and isinstance(item[0], str)
+            and isinstance(item[1], EventLog)
+        ):
+            raw_label, event_log = item
+            label = raw_label.strip() or f"{event_log.dispatcher_name} / {event_log.idle_policy_name}"
+            meta = None
+        else:
+            raise TypeError(
+                f"runs[{idx}] must be a ComparisonRun, (label, EventLog) tuple, or EventLog, "
+                f"got {type(item).__name__}"
+            )
+
+        if not event_log.ticks:
+            raise ValueError(
+                f"runs[{idx}] ({label!r}) must contain at least one tick snapshot"
+            )
+        normalized.append((label, event_log, meta))
+    return normalized
+
+
+def _resolve_pair_entry(
+    selector: int | str,
+    entries: Sequence[dict[str, Any]],
+    side: str,
+) -> dict[str, Any]:
+    if isinstance(selector, bool):
+        raise ValueError(f"default_pair {side} selector cannot be a bool")
+    if isinstance(selector, int):
+        if selector < 0 or selector >= len(entries):
+            raise ValueError(
+                f"default_pair {side} index {selector} out of range for {len(entries)} runs"
+            )
+        return entries[selector]
+    if isinstance(selector, str):
+        for entry in entries:
+            if entry["id"] == selector:
+                return entry
+        for entry in entries:
+            if entry["label"] == selector:
+                return entry
+        raise ValueError(f"default_pair {side} selector {selector!r} did not match any run id or label")
+    raise ValueError(f"default_pair {side} selector must be an int or str, got {type(selector).__name__}")
+
+
+def build_multi_comparison_viewer_payload(
+    runs: ComparisonResult | Sequence[ComparisonRun | tuple[str, EventLog] | EventLog],
+    *,
+    default_pair: tuple[int | str, int | str] | Sequence[int | str] | None = None,
+) -> dict[str, Any]:
+    """Build a multi-run comparison viewer payload with an active A/B pair and full run catalog."""
+    normalized = _normalize_multi_comparison_runs(runs)
+    used_labels: set[str] = set()
+    used_ids: set[str] = set()
+    entries: list[dict[str, Any]] = []
+
+    for idx, (raw_label, event_log, meta) in enumerate(normalized):
+        label = _make_unique_display_label(raw_label, used_labels)
+        run_id = _make_unique_run_id(label, used_ids, idx)
+        entries.append(_build_comparison_run_entry(run_id, label, event_log, meta=meta))
+
+    if default_pair is None:
+        entry_a, entry_b = entries[0], entries[1]
+    else:
+        if (
+            isinstance(default_pair, (str, bytes))
+            or not isinstance(default_pair, Sequence)
+            or len(default_pair) != 2
+        ):
+            raise ValueError("default_pair must be a 2-element sequence of (run_a, run_b) selectors")
+        entry_a = _resolve_pair_entry(default_pair[0], entries, "A")
+        entry_b = _resolve_pair_entry(default_pair[1], entries, "B")
+
+    max_tick = max(entry_a["max_tick"], entry_b["max_tick"])
+    return {
+        "schema_version": 1,
+        "mode": "comparison",
+        "max_tick": max_tick,
+        "active_pair": [entry_a["id"], entry_b["id"]],
+        "runs": entries,
     }
 
 
@@ -821,9 +997,21 @@ def _load_inlined_assets() -> tuple[str, str, str, str, str]:
     return three_iife, orbit_iife, css_raw, analytics_js, viewer_js
 
 
-def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
+def render_viewer_html(
+    event_log: EventLog,
+    *,
+    title: str | None = None,
+    banking_mode: str | None = None,
+    fairness_weight: float | None = None,
+    fairness_exponent: float | None = None,
+) -> str:
     """Render a self-contained offline Three.js 3D replay HTML page from an EventLog."""
-    payload = build_viewer_payload(event_log)
+    payload = build_viewer_payload(
+        event_log,
+        banking_mode=banking_mode,
+        fairness_weight=fairness_weight,
+        fairness_exponent=fairness_exponent,
+    )
     payload_json = _escape_inline_json(
         json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     )
@@ -850,11 +1038,14 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
       <div class="brand-group">
         <span class="brand-title">elevator-bus</span>
         <span class="brand-tag" id="brand-mode-tag">Split View</span>
-        <div class="meta-pills">
+        <div class="meta-pills" id="meta-pills">
           <span class="pill"><span class="pill-label">Dispatcher</span><span id="meta-dispatcher"></span></span>
           <span class="pill"><span class="pill-label">Idle</span><span id="meta-idle"></span></span>
+          <span class="pill"><span class="pill-label">Banking</span><span id="meta-banking"></span></span>
           <span class="pill"><span class="pill-label">Building</span><span id="meta-building"></span></span>
           <span class="pill"><span class="pill-label">Dwell</span><span id="meta-dwell"></span></span>
+          <span class="pill pill-rejected collapsed" id="meta-rejected-pill"><span class="pill-label">Rejected</span><span id="meta-rejected">0</span></span>
+          <span class="pill pill-live collapsed" id="perpetual-badge"><span class="live-dot"></span><span id="perpetual-counter-text">LIVE</span></span>
         </div>
       </div>
 
@@ -1127,29 +1318,32 @@ def render_viewer_html(event_log: EventLog, *, title: str | None = None) -> str:
 """
 
 
-def render_comparison_viewer_html(
-    event_log_a: EventLog,
-    event_log_b: EventLog,
+def _render_comparison_html_from_payload(
+    payload: dict[str, Any],
     *,
-    label_a: str | None = None,
-    label_b: str | None = None,
     title: str | None = None,
 ) -> str:
-    """Render a self-contained offline side-by-side 3D + analytical comparison HTML page."""
-    payload = build_comparison_viewer_payload(
-        event_log_a,
-        event_log_b,
-        label_a=label_a,
-        label_b=label_b,
-    )
     payload_json = _escape_inline_json(
         json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     )
     three_iife, orbit_iife, css_raw, analytics_js, viewer_js = _load_inlined_assets()
 
-    run_a_label = payload["runs"][0]["label"]
-    run_b_label = payload["runs"][1]["label"]
-    page_title = title or f"elevator-bus · Compare ({run_a_label} vs {run_b_label})"
+    runs_list = payload["runs"]
+    active_pair = payload.get("active_pair")
+    by_id = {r["id"]: r for r in runs_list}
+    if active_pair and len(active_pair) == 2 and active_pair[0] in by_id and active_pair[1] in by_id:
+        run_a_label = by_id[active_pair[0]]["label"]
+        run_b_label = by_id[active_pair[1]]["label"]
+    else:
+        run_a_label = runs_list[0]["label"]
+        run_b_label = runs_list[1]["label"]
+
+    if title:
+        page_title = title
+    elif len(runs_list) > 2:
+        page_title = f"elevator-bus · Compare ({len(runs_list)} runs: {run_a_label} vs {run_b_label})"
+    else:
+        page_title = f"elevator-bus · Compare ({run_a_label} vs {run_b_label})"
     safe_title = html_lib.escape(page_title)
 
     return f"""<!DOCTYPE html>
@@ -1168,10 +1362,17 @@ def render_comparison_viewer_html(
       <div class="brand-group">
         <span class="brand-title">elevator-bus</span>
         <span class="brand-tag brand-tag-cmp" id="brand-mode-tag">Compare · Split</span>
-        <div class="meta-pills">
-          <span class="pill pill-run-a"><span class="run-dot run-dot-a"></span><span class="pill-label">A</span><span id="meta-run-a"></span><span id="meta-run-a-done" class="run-done-badge collapsed"></span></span>
-          <span class="pill pill-run-b"><span class="run-dot run-dot-b"></span><span class="pill-label">B</span><span id="meta-run-b"></span><span id="meta-run-b-done" class="run-done-badge collapsed"></span></span>
+        <div class="meta-pills" id="meta-pills">
+          <span class="pill pill-run-a"><span class="run-dot run-dot-a"></span><span class="pill-label">A</span><span id="meta-run-a"></span><select id="select-run-a" class="cmp-run-select collapsed" aria-label="Select Run A algorithm"></select><span id="meta-run-a-done" class="run-done-badge collapsed"></span></span>
+          <button type="button" id="btn-swap-runs" class="btn btn-sm btn-swap-runs" title="Swap Run A and Run B">⇄</button>
+          <span class="pill pill-run-b"><span class="run-dot run-dot-b"></span><span class="pill-label">B</span><span id="meta-run-b"></span><select id="select-run-b" class="cmp-run-select collapsed" aria-label="Select Run B algorithm"></select><span id="meta-run-b-done" class="run-done-badge collapsed"></span></span>
+          <span class="pill pill-fairness collapsed" id="meta-fairness-pill"><span class="pill-label">Fairness</span><span id="meta-fairness"></span></span>
+          <span class="pill"><span class="pill-label">Idle</span><span id="meta-idle"></span></span>
+          <span class="pill"><span class="pill-label">Banking</span><span id="meta-banking"></span></span>
           <span class="pill"><span class="pill-label">Building</span><span id="meta-building"></span></span>
+          <span class="pill"><span class="pill-label">Dwell</span><span id="meta-dwell"></span></span>
+          <span class="pill pill-rejected collapsed" id="meta-rejected-pill"><span class="pill-label">Rejected</span><span id="meta-rejected">0</span></span>
+          <span class="pill pill-live collapsed" id="perpetual-badge"><span class="live-dot"></span><span id="perpetual-counter-text">LIVE</span></span>
         </div>
       </div>
 
@@ -1451,15 +1652,56 @@ def render_comparison_viewer_html(
 """
 
 
+def render_comparison_viewer_html(
+    event_log_a: EventLog,
+    event_log_b: EventLog,
+    *,
+    label_a: str | None = None,
+    label_b: str | None = None,
+    title: str | None = None,
+) -> str:
+    """Render a self-contained offline side-by-side 3D + analytical comparison HTML page."""
+    payload = build_comparison_viewer_payload(
+        event_log_a,
+        event_log_b,
+        label_a=label_a,
+        label_b=label_b,
+    )
+    return _render_comparison_html_from_payload(payload, title=title)
+
+
+def render_multi_comparison_viewer_html(
+    runs: ComparisonResult | Sequence[ComparisonRun | tuple[str, EventLog] | EventLog],
+    *,
+    default_pair: tuple[int | str, int | str] | Sequence[int | str] | None = None,
+    title: str | None = None,
+) -> str:
+    """Render a self-contained offline comparison HTML with interactive Run A / Run B selectors."""
+    payload = build_multi_comparison_viewer_payload(runs, default_pair=default_pair)
+    return _render_comparison_html_from_payload(payload, title=title)
+
+
 def write_viewer_html(
     event_log: EventLog,
     path: str | Path,
     *,
     title: str | None = None,
+    banking_mode: str | None = None,
+    fairness_weight: float | None = None,
+    fairness_exponent: float | None = None,
 ) -> Path:
     """Write a self-contained offline 3D replay viewer HTML file to `path`."""
     dest = Path(path)
-    write_text(dest, render_viewer_html(event_log, title=title))
+    write_text(
+        dest,
+        render_viewer_html(
+            event_log,
+            title=title,
+            banking_mode=banking_mode,
+            fairness_weight=fairness_weight,
+            fairness_exponent=fairness_exponent,
+        ),
+    )
     return dest
 
 
@@ -1483,6 +1725,22 @@ def write_comparison_viewer_html(
             label_b=label_b,
             title=title,
         ),
+    )
+    return dest
+
+
+def write_multi_comparison_viewer_html(
+    runs: ComparisonResult | Sequence[ComparisonRun | tuple[str, EventLog] | EventLog],
+    path: str | Path,
+    *,
+    default_pair: tuple[int | str, int | str] | Sequence[int | str] | None = None,
+    title: str | None = None,
+) -> Path:
+    """Write a self-contained offline multi-run comparison viewer HTML file to `path`."""
+    dest = Path(path)
+    write_text(
+        dest,
+        render_multi_comparison_viewer_html(runs, default_pair=default_pair, title=title),
     )
     return dest
 

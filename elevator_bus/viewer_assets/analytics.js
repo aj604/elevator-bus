@@ -280,10 +280,12 @@ window.ElevatorAnalytics = (() => {
       waitingCount: 0,
     };
     if (!run || elevatorId < 0 || elevatorId >= run.numElevators) return empty;
-    const clampedU = Math.max(0, Math.min(run.maxTick, Number.isFinite(u) ? u : 0));
+    const tickOffset = run.tickOffset || 0;
+    const clampedU = Math.max(tickOffset, Math.min(run.maxTick, Number.isFinite(u) ? u : tickOffset));
     const t0 = Math.min(run.maxTick, Math.floor(clampedU));
+    const slot0 = Math.max(0, Math.min(Math.max(0, run.numTicks - 1), t0 - tickOffset));
     const nextStop = run.nextStopFloor
-      ? run.nextStopFloor[t0 * run.numElevators + elevatorId] || 0
+      ? run.nextStopFloor[slot0 * run.numElevators + elevatorId] || 0
       : 0;
 
     const list =
@@ -564,6 +566,9 @@ window.ElevatorAnalytics = (() => {
       buildingLayout: bLayout,
       dispatcher: eventLog.dispatcher,
       idlePolicy: eventLog.idle_policy,
+      rejected: Array.isArray(eventLog.rejected) ? eventLog.rejected.slice() : [],
+      isLive: false,
+      tickOffset: 0,
       numFloors,
       numElevators,
       capacity,
@@ -605,13 +610,520 @@ window.ElevatorAnalytics = (() => {
   }
 
   /**
+   * Create a bounded sliding-window RunData buffer for Perpetual Live Feed mode.
+   */
+  function createLiveRunData(eventLog, buildingLayout, legacyLayout, opts = {}) {
+    const config = eventLog.config;
+    const bLayout = buildingLayout || synthesizeBuildingLayout(legacyLayout, config);
+    const numFloors = config.num_floors;
+    const numElevators = config.num_elevators;
+    const capacity = config.capacity;
+    const banks = bLayout.banks;
+    const shafts = bLayout.shafts;
+    const numBanks = banks.length;
+    const isSmallBuilding = numBanks === 1 && numElevators <= 8;
+    const waitUrgencyScale = Math.max(18, numFloors * 1.4);
+
+    const windowTicks = Math.max(10, Math.floor(opts.windowTicks || 300));
+    const cap = windowTicks + 1;
+    const rollingMetricsLimit = Math.max(200, Math.floor(opts.rollingMetricsLimit || 500));
+
+    const floorArr = new Float32Array(cap * numElevators);
+    const loadArr = new Uint16Array(cap * numElevators);
+    const doorArr = new Uint8Array(cap * numElevators);
+    const dirArr = new Int8Array(cap * numElevators);
+    const nextStopFloor = new Int16Array(cap * numElevators);
+
+    const activeCarsPerTick = new Uint16Array(cap);
+    const activeCarsByBankPerTick = Array.from({ length: numBanks }, () => new Uint16Array(cap));
+    const loadSumPerTick = new Uint32Array(cap);
+    const idleCumByBank = Array.from({ length: numBanks }, () => new Uint32Array(cap));
+    const peakLoadByCar = new Uint16Array(numElevators);
+
+    const waitDepthPerTick = new Uint32Array(cap);
+    const rideDepthPerTick = new Uint32Array(cap);
+    const waitDepthByBankPerTick = Array.from({ length: numBanks }, () => new Uint32Array(cap));
+    const maxQueueDepthByBank = new Uint32Array(numBanks);
+    maxQueueDepthByBank.fill(1);
+
+    const phaseRuns = {
+      phaseStart: Array.from({ length: numElevators }, () => new Int32Array(cap)),
+      phaseLen: Array.from({ length: numElevators }, () => new Int32Array(cap)),
+      zeroDwellFlash: Array.from({ length: numElevators }, () => new Uint8Array(cap)),
+    };
+
+    const servedSets = (config.served_floors || []).map((arr) => new Set(arr));
+    const isExpressCar = servedSets.map((s) => s.size < numFloors);
+
+    const run = {
+      eventLog,
+      config,
+      buildingLayout: bLayout,
+      dispatcher: eventLog.dispatcher || "unknown",
+      idlePolicy: eventLog.idle_policy || "stay",
+      rejected: Array.isArray(eventLog.rejected) ? eventLog.rejected.slice() : [],
+      isLive: true,
+      hasLiveTicks: false,
+      liveWindowTicks: windowTicks,
+      liveBufferCap: cap,
+      rollingMetricsLimit,
+      tickOffset: 0,
+      numFloors,
+      numElevators,
+      capacity,
+      numTicks: 1,
+      maxTick: 0,
+      banks,
+      shafts,
+      numBanks,
+      isSmallBuilding,
+      waitUrgencyScale,
+      floorArr,
+      loadArr,
+      doorArr,
+      dirArr,
+      nextStopFloor,
+      activeCarsPerTick,
+      activeCarsByBankPerTick,
+      loadSumPerTick,
+      idleCumByBank,
+      peakLoadByCar,
+      waitDepthPerTick,
+      waitDepthByBankPerTick,
+      rideDepthPerTick,
+      maxQueueDepth: 1,
+      maxQueueDepthByBank,
+      maxHistWait: 10,
+      maxHistTotal: 15,
+      passengers: [],
+      passengersByCar: Array.from({ length: numElevators }, () => []),
+      passengersByFloor: Array.from({ length: numFloors }, () => []),
+      missedEvents: [],
+      servedSets,
+      isExpressCar,
+      phaseRuns,
+      _paxById: new Map(),
+      _missedCount: 0,
+      _missedByBank: new Uint32Array(numBanks),
+      _totalRequested: 0,
+      _totalDelivered: 0,
+      _totalIdleTicksByBank: new Uint32Array(numBanks),
+      _ticksProcessed: 0,
+      liveWaitSamples: [],
+      liveTotalSamples: [],
+      liveMetrics: null,
+    };
+
+    // Seed initial tick 0 from starting_floors or any initial ticks/events in eventLog
+    const initialTicks = Array.isArray(eventLog.ticks) ? eventLog.ticks : [];
+    const initialEvents = Array.isArray(eventLog.events) ? eventLog.events : [];
+    if (initialTicks.length > 0) {
+      const evByTick = new Map();
+      for (let i = 0; i < initialEvents.length; i++) {
+        const ev = initialEvents[i];
+        let bucket = evByTick.get(ev.tick);
+        if (!bucket) {
+          bucket = [];
+          evByTick.set(ev.tick, bucket);
+        }
+        bucket.push(ev);
+      }
+      for (let i = 0; i < initialTicks.length; i++) {
+        const snap = initialTicks[i];
+        appendLiveTick(run, {
+          tick: snap.tick,
+          snapshot: snap,
+          events: evByTick.get(snap.tick) || [],
+          rejected: [],
+        });
+      }
+    } else {
+      const starts = config.starting_floors || [];
+      for (let e = 0; e < numElevators; e++) {
+        floorArr[e] = starts[e] != null ? starts[e] : 1;
+        loadArr[e] = 0;
+        doorArr[e] = DOOR_CODES.IDLE;
+        dirArr[e] = 0;
+        phaseRuns.phaseLen[e][0] = 1;
+      }
+    }
+
+    run.finalStats = computeSnapshot(run, run.maxTick, { activeBank: -1, maxWorst: 10 });
+    return run;
+  }
+
+  function _shiftLiveBufferLeft(run) {
+    const nE = run.numElevators;
+    run.floorArr.copyWithin(0, nE);
+    run.loadArr.copyWithin(0, nE);
+    run.doorArr.copyWithin(0, nE);
+    run.dirArr.copyWithin(0, nE);
+    run.nextStopFloor.copyWithin(0, nE);
+    run.activeCarsPerTick.copyWithin(0, 1);
+    run.loadSumPerTick.copyWithin(0, 1);
+    run.waitDepthPerTick.copyWithin(0, 1);
+    run.rideDepthPerTick.copyWithin(0, 1);
+    for (let b = 0; b < run.numBanks; b++) {
+      run.activeCarsByBankPerTick[b].copyWithin(0, 1);
+      run.idleCumByBank[b].copyWithin(0, 1);
+      run.waitDepthByBankPerTick[b].copyWithin(0, 1);
+    }
+    for (let e = 0; e < nE; e++) {
+      run.phaseRuns.phaseStart[e].copyWithin(0, 1);
+      run.phaseRuns.phaseLen[e].copyWithin(0, 1);
+      run.phaseRuns.zeroDwellFlash[e].copyWithin(0, 1);
+    }
+    run.tickOffset += 1;
+  }
+
+  function _estimateLiveNextStop(run, e, floor, dir, doorCode) {
+    if (doorCode === DOOR_CODES.IDLE) return 0;
+    const list = run.passengersByCar[e];
+    if (!list || list.length === 0) return 0;
+    let bestInDir = 0;
+    let bestInDirDist = Infinity;
+    let bestAny = 0;
+    let bestAnyDist = Infinity;
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      if (p.alightTick !== null) continue;
+      const target = p.boardTick !== null ? p.dest : p.source;
+      if (target === floor) continue;
+      const diff = target - floor;
+      const dist = Math.abs(diff);
+      if (dist < bestAnyDist) {
+        bestAnyDist = dist;
+        bestAny = target;
+      }
+      if (dir !== 0 && Math.sign(diff) === dir && dist < bestInDirDist) {
+        bestInDirDist = dist;
+        bestInDir = target;
+      }
+    }
+    return bestInDir || bestAny;
+  }
+
+  /**
+   * Append a single TickStepResult-shaped frame to a live RunData buffer.
+   */
+  function appendLiveTick(run, frame) {
+    if (!run || !run.isLive || !frame) return run;
+    const snapshot = frame.snapshot || frame;
+    const elevs = snapshot.elevators || [];
+    const tick =
+      frame.tick != null
+        ? frame.tick
+        : snapshot.tick != null
+        ? snapshot.tick
+        : run.hasLiveTicks
+        ? run.maxTick + 1
+        : 0;
+
+    let slot;
+    if (!run.hasLiveTicks) {
+      run.tickOffset = tick;
+      run.numTicks = 1;
+      run.maxTick = tick;
+      run.hasLiveTicks = true;
+      slot = 0;
+    } else if (tick <= run.maxTick && tick >= run.tickOffset) {
+      slot = tick - run.tickOffset;
+    } else {
+      if (run.numTicks >= run.liveBufferCap) {
+        _shiftLiveBufferLeft(run);
+        slot = run.liveBufferCap - 1;
+        run.numTicks = run.liveBufferCap;
+      } else {
+        slot = run.numTicks;
+        run.numTicks += 1;
+      }
+      run.maxTick = tick;
+    }
+
+    run._ticksProcessed += 1;
+
+    const nE = run.numElevators;
+    const base = slot * nE;
+    let activeCount = 0;
+    let lSum = 0;
+    for (let b = 0; b < run.numBanks; b++) {
+      run.activeCarsByBankPerTick[b][slot] = 0;
+    }
+
+    for (let e = 0; e < nE; e++) {
+      const es = elevs[e];
+      if (!es) continue;
+      const dc = DOOR_CODES[es.door_state] ?? 0;
+      const bId = run.shafts[e] ? run.shafts[e].bank_id : 0;
+      const dir = es.direction === "UP" ? 1 : es.direction === "DOWN" ? -1 : 0;
+      run.floorArr[base + e] = es.floor;
+      run.loadArr[base + e] = es.load;
+      run.doorArr[base + e] = dc;
+      run.dirArr[base + e] = dir;
+      lSum += es.load;
+      if (es.load > run.peakLoadByCar[e]) run.peakLoadByCar[e] = es.load;
+      if (dc === DOOR_CODES.IDLE || dc === DOOR_CODES.REPOSITIONING) {
+        run._totalIdleTicksByBank[bId] += 1;
+      } else {
+        activeCount++;
+        run.activeCarsByBankPerTick[bId][slot] += 1;
+      }
+
+      // Incremental OPENING/CLOSING door phase tracking
+      run.phaseRuns.zeroDwellFlash[e][slot] = 0;
+      if ((dc === DOOR_CODES.OPENING || dc === DOOR_CODES.CLOSING) && slot > 0 && run.doorArr[(slot - 1) * nE + e] === dc) {
+        const startTick = run.phaseRuns.phaseStart[e][slot - 1];
+        const newLen = Math.max(1, tick - startTick + 1);
+        run.phaseRuns.phaseStart[e][slot] = startTick;
+        run.phaseRuns.phaseLen[e][slot] = newLen;
+        for (let k = Math.max(0, startTick - run.tickOffset); k < slot; k++) {
+          run.phaseRuns.phaseLen[e][k] = newLen;
+        }
+      } else {
+        run.phaseRuns.phaseStart[e][slot] = tick;
+        run.phaseRuns.phaseLen[e][slot] = 1;
+      }
+    }
+
+    for (let b = 0; b < run.numBanks; b++) {
+      run.idleCumByBank[b][slot] = run._totalIdleTicksByBank[b];
+    }
+    run.activeCarsPerTick[slot] = activeCount;
+    run.loadSumPerTick[slot] = lSum;
+
+    // Ingest passenger events for this tick
+    const events = Array.isArray(frame.events) ? frame.events : [];
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      let p = run._paxById.get(ev.passenger_id);
+      if (!p) {
+        p = {
+          id: ev.passenger_id,
+          reqTick: ev.tick != null ? ev.tick : tick,
+          elevatorId: ev.elevator_id != null ? ev.elevator_id : 0,
+          bankId:
+            ev.elevator_id != null && run.shafts[ev.elevator_id]
+              ? run.shafts[ev.elevator_id].bank_id
+              : 0,
+          source: ev.source || 1,
+          dest: ev.dest || 1,
+          boardTick: null,
+          alightTick: null,
+          missedTicks: [],
+          _indexedCar: -1,
+          _indexedFloor: -1,
+        };
+        run._paxById.set(ev.passenger_id, p);
+        run.passengers.push(p);
+      }
+
+      if (ev.event_type === "requested") {
+        p.reqTick = ev.tick != null ? ev.tick : tick;
+        if (ev.source != null) p.source = ev.source;
+        if (ev.dest != null) p.dest = ev.dest;
+        run._totalRequested += 1;
+      } else if (ev.event_type === "assigned") {
+        if (ev.elevator_id != null) {
+          p.elevatorId = ev.elevator_id;
+          p.bankId = run.shafts[ev.elevator_id] ? run.shafts[ev.elevator_id].bank_id : 0;
+        }
+        if (ev.source != null) p.source = ev.source;
+        if (ev.dest != null) p.dest = ev.dest;
+      } else if (ev.event_type === "boarded") {
+        const bt = ev.tick != null ? ev.tick : tick;
+        p.boardTick = bt;
+        if (ev.elevator_id != null) {
+          p.elevatorId = ev.elevator_id;
+          p.bankId = run.shafts[ev.elevator_id] ? run.shafts[ev.elevator_id].bank_id : 0;
+        }
+        const wait = Math.max(0, bt - p.reqTick);
+        run.liveWaitSamples.push(wait);
+        if (run.liveWaitSamples.length > run.rollingMetricsLimit) run.liveWaitSamples.shift();
+        if (wait > run.maxHistWait) run.maxHistWait = wait;
+        if (ev.elevator_id != null && ev.elevator_id >= 0 && ev.elevator_id < nE) {
+          const dc = run.doorArr[base + ev.elevator_id];
+          if (dc === DOOR_CODES.MOVING || dc === DOOR_CODES.IDLE || dc === DOOR_CODES.REPOSITIONING) {
+            run.phaseRuns.zeroDwellFlash[ev.elevator_id][slot] = 1;
+          }
+        }
+      } else if (ev.event_type === "alighted") {
+        const at = ev.tick != null ? ev.tick : tick;
+        p.alightTick = at;
+        run._totalDelivered += 1;
+        if (ev.elevator_id != null) {
+          p.elevatorId = ev.elevator_id;
+          p.bankId = run.shafts[ev.elevator_id] ? run.shafts[ev.elevator_id].bank_id : 0;
+        }
+        const tot = Math.max(0, at - p.reqTick);
+        run.liveTotalSamples.push(tot);
+        if (run.liveTotalSamples.length > run.rollingMetricsLimit) run.liveTotalSamples.shift();
+        if (tot > run.maxHistTotal) run.maxHistTotal = tot;
+        if (ev.elevator_id != null && ev.elevator_id >= 0 && ev.elevator_id < nE) {
+          const dc = run.doorArr[base + ev.elevator_id];
+          if (dc === DOOR_CODES.MOVING || dc === DOOR_CODES.IDLE || dc === DOOR_CODES.REPOSITIONING) {
+            run.phaseRuns.zeroDwellFlash[ev.elevator_id][slot] = 1;
+          }
+        }
+      } else if (ev.event_type === "missed_pickup") {
+        const mt = ev.tick != null ? ev.tick : tick;
+        p.missedTicks.push(mt);
+        const eid = ev.elevator_id != null ? ev.elevator_id : p.elevatorId;
+        const bId = run.shafts[eid] ? run.shafts[eid].bank_id : p.bankId;
+        run._missedCount += 1;
+        if (bId >= 0 && bId < run.numBanks) run._missedByBank[bId] += 1;
+        run.missedEvents.push({ tick: mt, bankId: bId, elevatorId: eid, passengerId: ev.passenger_id });
+        if (run.missedEvents.length > 500) run.missedEvents.shift();
+      }
+
+      if (p._indexedCar !== p.elevatorId && p.elevatorId >= 0 && p.elevatorId < nE) {
+        if (p._indexedCar >= 0 && run.passengersByCar[p._indexedCar]) {
+          const prevList = run.passengersByCar[p._indexedCar];
+          const idx = prevList.indexOf(p);
+          if (idx >= 0) prevList.splice(idx, 1);
+        }
+        run.passengersByCar[p.elevatorId].push(p);
+        p._indexedCar = p.elevatorId;
+      }
+      if (p._indexedFloor !== p.source && p.source >= 1 && p.source <= run.numFloors) {
+        if (p._indexedFloor >= 1 && run.passengersByFloor[p._indexedFloor - 1]) {
+          const prevList = run.passengersByFloor[p._indexedFloor - 1];
+          const idx = prevList.indexOf(p);
+          if (idx >= 0) prevList.splice(idx, 1);
+        }
+        run.passengersByFloor[p.source - 1].push(p);
+        p._indexedFloor = p.source;
+      }
+    }
+
+    // Prune completed passengers older than 2 ticks to keep memory bounded in perpetual feeds
+    if (run.passengers.length > 0) {
+      let pruned = false;
+      const kept = [];
+      for (let i = 0; i < run.passengers.length; i++) {
+        const p = run.passengers[i];
+        if (p.alightTick !== null && tick - p.alightTick > 2) {
+          run._paxById.delete(p.id);
+          pruned = true;
+        } else {
+          kept.push(p);
+        }
+      }
+      if (pruned) {
+        run.passengers = kept;
+        for (let e = 0; e < nE; e++) run.passengersByCar[e].length = 0;
+        for (let f = 0; f < run.numFloors; f++) run.passengersByFloor[f].length = 0;
+        for (let i = 0; i < kept.length; i++) {
+          const p = kept[i];
+          if (p.elevatorId >= 0 && p.elevatorId < nE) {
+            run.passengersByCar[p.elevatorId].push(p);
+            p._indexedCar = p.elevatorId;
+          }
+          if (p.source >= 1 && p.source <= run.numFloors) {
+            run.passengersByFloor[p.source - 1].push(p);
+            p._indexedFloor = p.source;
+          }
+        }
+      }
+    }
+
+    // Append rejected rows if any
+    if (Array.isArray(frame.rejected) && frame.rejected.length > 0) {
+      for (let i = 0; i < frame.rejected.length; i++) {
+        run.rejected.push(frame.rejected[i]);
+      }
+    }
+
+    // Estimate live next-stop floor per car for destination beams
+    for (let e = 0; e < nE; e++) {
+      run.nextStopFloor[base + e] = _estimateLiveNextStop(
+        run,
+        e,
+        Math.round(run.floorArr[base + e]),
+        run.dirArr[base + e],
+        run.doorArr[base + e]
+      );
+    }
+
+    // Recompute live queue & riding depths for this tick
+    let waitingNow = 0;
+    let ridingNow = 0;
+    const bankWaiting = new Uint32Array(run.numBanks);
+    for (let i = 0; i < run.passengers.length; i++) {
+      const p = run.passengers[i];
+      if (p.alightTick !== null && tick >= p.alightTick) continue;
+      if (p.boardTick !== null && tick >= p.boardTick) {
+        ridingNow++;
+      } else if (p.reqTick <= tick) {
+        waitingNow++;
+        if (p.bankId >= 0 && p.bankId < run.numBanks) bankWaiting[p.bankId]++;
+      }
+    }
+    const m = frame.metrics || null;
+    const waitVal = m && m.active_waiting != null ? m.active_waiting : waitingNow;
+    const rideVal = m && m.active_riding != null ? m.active_riding : ridingNow;
+    run.waitDepthPerTick[slot] = waitVal;
+    run.rideDepthPerTick[slot] = rideVal;
+    if (waitVal > run.maxQueueDepth) run.maxQueueDepth = waitVal;
+    for (let b = 0; b < run.numBanks; b++) {
+      run.waitDepthByBankPerTick[b][slot] = bankWaiting[b];
+      if (bankWaiting[b] > run.maxQueueDepthByBank[b]) {
+        run.maxQueueDepthByBank[b] = bankWaiting[b];
+      }
+    }
+
+    if (m) {
+      run.liveMetrics = {
+        total_requested: m.total_requested != null ? m.total_requested : run._totalRequested,
+        total_delivered: m.total_delivered != null ? m.total_delivered : run._totalDelivered,
+        active_waiting: waitVal,
+        active_riding: rideVal,
+        missed_pickups: m.missed_pickups != null ? m.missed_pickups : run._missedCount,
+        avg_wait: m.avg_wait != null ? m.avg_wait : null,
+        p95_wait: m.p95_wait != null ? m.p95_wait : null,
+        max_wait: m.max_wait != null ? m.max_wait : null,
+        avg_total: m.avg_total != null ? m.avg_total : null,
+        idle_share: m.idle_share != null ? m.idle_share : 0,
+        throughput_per_100_ticks:
+          m.throughput_per_100_ticks != null ? m.throughput_per_100_ticks : 0,
+      };
+      if (m.max_wait != null && m.max_wait > run.maxHistWait) run.maxHistWait = m.max_wait;
+    } else {
+      const sortedW = run.liveWaitSamples.slice().sort((a, b) => a - b);
+      const sortedT = run.liveTotalSamples.slice().sort((a, b) => a - b);
+      const avgW = sortedW.length ? sortedW.reduce((s, v) => s + v, 0) / sortedW.length : null;
+      const avgT = sortedT.length ? sortedT.reduce((s, v) => s + v, 0) / sortedT.length : null;
+      let totalIdle = 0;
+      for (let b = 0; b < run.numBanks; b++) totalIdle += run._totalIdleTicksByBank[b];
+      const totalCarTicks = Math.max(1, run.numElevators * run._ticksProcessed);
+      const elapsed = Math.max(1, tick + 1);
+      run.liveMetrics = {
+        total_requested: run._totalRequested,
+        total_delivered: run._totalDelivered,
+        active_waiting: waitVal,
+        active_riding: rideVal,
+        missed_pickups: run._missedCount,
+        avg_wait: avgW,
+        p95_wait: percentile(sortedW, 95),
+        max_wait: sortedW.length ? sortedW[sortedW.length - 1] : null,
+        avg_total: avgT,
+        idle_share: totalIdle / totalCarTicks,
+        throughput_per_100_ticks: (run._totalDelivered * 100) / elapsed,
+      };
+    }
+
+    return run;
+  }
+
+  /**
    * Compute live KPI snapshot at continuous tick `u` purely from RunData (zero drift on backward scrub).
    */
   function computeSnapshot(run, u, opts = {}) {
     const activeBank = opts.activeBank != null ? opts.activeBank : -1;
     const maxWorst = opts.maxWorst != null ? opts.maxWorst : 10;
-    const clampedU = Math.max(0, Math.min(run.maxTick, Number.isFinite(u) ? u : 0));
+    const tickOffset = run.tickOffset || 0;
+    const clampedU = Math.max(tickOffset, Math.min(run.maxTick, Number.isFinite(u) ? u : tickOffset));
     const t0 = Math.min(run.maxTick, Math.floor(clampedU));
+    const slot0 = Math.max(0, Math.min(Math.max(0, run.numTicks - 1), t0 - tickOffset));
 
     const floorQueue = new Int32Array(run.numFloors);
     const floorMaxWait = new Float32Array(run.numFloors);
@@ -637,7 +1149,7 @@ window.ElevatorAnalytics = (() => {
     }));
 
     // Live elevator loads per bank at tick t0
-    const base0 = t0 * run.numElevators;
+    const base0 = slot0 * run.numElevators;
     for (let e = 0; e < run.numElevators; e++) {
       const bId = run.shafts[e] ? run.shafts[e].bank_id : 0;
       bankStats[bId].curLoad += run.loadArr[base0 + e];
@@ -645,11 +1157,18 @@ window.ElevatorAnalytics = (() => {
 
     // Missed pickups up to tick t0
     let missedTotal = 0;
-    for (let i = 0; i < run.missedEvents.length; i++) {
-      const me = run.missedEvents[i];
-      if (me.tick > t0) continue;
-      if (bankStats[me.bankId]) bankStats[me.bankId].missed++;
-      if (activeBank < 0 || me.bankId === activeBank) missedTotal++;
+    if (run.isLive && run._missedByBank) {
+      for (let b = 0; b < run.numBanks; b++) {
+        bankStats[b].missed = run._missedByBank[b];
+        if (activeBank < 0 || b === activeBank) missedTotal += run._missedByBank[b];
+      }
+    } else {
+      for (let i = 0; i < run.missedEvents.length; i++) {
+        const me = run.missedEvents[i];
+        if (me.tick > t0) continue;
+        if (bankStats[me.bankId]) bankStats[me.bankId].missed++;
+        if (activeBank < 0 || me.bankId === activeBank) missedTotal++;
+      }
     }
 
     let waitingTotal = 0;
@@ -722,14 +1241,20 @@ window.ElevatorAnalytics = (() => {
       }
     }
 
+    if (run.isLive && activeBank < 0) {
+      waits.length = 0;
+      for (let i = 0; i < run.liveWaitSamples.length; i++) waits.push(run.liveWaitSamples[i]);
+      totals.length = 0;
+      for (let i = 0; i < run.liveTotalSamples.length; i++) totals.push(run.liveTotalSamples[i]);
+    }
     waits.sort((a, b) => a - b);
     totals.sort((a, b) => a - b);
     worstCandidates.sort((a, b) => b.wait - a.wait || a.p.reqTick - b.p.reqTick);
 
-    const avgWait = waits.length ? waitSum / waits.length : null;
+    let avgWait = waits.length ? waits.reduce((s, v) => s + v, 0) / waits.length : null;
     const medianWait = percentile(waits, 50);
-    const p95Wait = percentile(waits, 95);
-    const avgTotal = totals.length ? totalSum / totals.length : null;
+    let p95Wait = percentile(waits, 95);
+    let avgTotal = totals.length ? totals.reduce((s, v) => s + v, 0) / totals.length : null;
     const medianTotal = percentile(totals, 50);
     const p95Total = percentile(totals, 95);
 
@@ -739,13 +1264,14 @@ window.ElevatorAnalytics = (() => {
     let globalWaiting = 0;
     let globalRiding = 0;
     let globalDelivered = 0;
+    const elapsedForIdle = run.isLive ? Math.max(1, run._ticksProcessed || 1) : t0 + 1;
     for (let b = 0; b < run.numBanks; b++) {
       const bs = bankStats[b];
       globalWaiting += bs.waiting;
       globalRiding += bs.riding;
       globalDelivered += bs.delivered;
-      const bCarTicks = Math.max(1, bs.bank.elevator_ids.length * (t0 + 1));
-      const bIdle = run.idleCumByBank[b][t0] || 0;
+      const bCarTicks = Math.max(1, bs.bank.elevator_ids.length * elapsedForIdle);
+      const bIdle = run.idleCumByBank[b][slot0] || 0;
       bs.idlePct = (bIdle / bCarTicks) * 100;
       bs.loadPct = Math.round((bs.curLoad / bs.capSum) * 100);
       if (bs.waits.length > 0) {
@@ -755,9 +1281,30 @@ window.ElevatorAnalytics = (() => {
       }
       if (activeBank >= 0 && b !== activeBank) continue;
       idleTicks += bIdle;
-      totalCarTicks += bs.bank.elevator_ids.length * (t0 + 1);
+      totalCarTicks += bs.bank.elevator_ids.length * elapsedForIdle;
     }
-    const idlePct = totalCarTicks > 0 ? (idleTicks / totalCarTicks) * 100 : 0;
+    let idlePct = totalCarTicks > 0 ? (idleTicks / totalCarTicks) * 100 : 0;
+    let throughputPer100 = 0;
+    let totalPaxOut = run.passengers.length;
+
+    if (run.isLive && run.liveMetrics && activeBank < 0) {
+      const lm = run.liveMetrics;
+      doneTotal = lm.total_delivered;
+      globalDelivered = lm.total_delivered;
+      scopedTotalPax = lm.total_requested;
+      totalPaxOut = lm.total_requested;
+      waitingTotal = lm.active_waiting;
+      globalWaiting = lm.active_waiting;
+      ridingTotal = lm.active_riding;
+      globalRiding = lm.active_riding;
+      missedTotal = lm.missed_pickups;
+      if (lm.avg_wait != null) avgWait = lm.avg_wait;
+      if (lm.p95_wait != null) p95Wait = lm.p95_wait;
+      if (lm.max_wait != null && lm.max_wait > maxWaitLive) maxWaitLive = lm.max_wait;
+      if (lm.avg_total != null) avgTotal = lm.avg_total;
+      if (lm.idle_share != null) idlePct = lm.idle_share * 100;
+      throughputPer100 = lm.throughput_per_100_ticks || 0;
+    }
 
     return {
       u: clampedU,
@@ -777,7 +1324,7 @@ window.ElevatorAnalytics = (() => {
       globalRiding,
       globalDelivered,
       scopedTotalPax,
-      totalPax: run.passengers.length,
+      totalPax: totalPaxOut,
       avgWait,
       medianWait,
       p95Wait,
@@ -787,6 +1334,7 @@ window.ElevatorAnalytics = (() => {
       p95Total,
       maxTotalLive,
       idlePct,
+      throughputPer100,
       worstTop: worstCandidates.slice(0, maxWorst),
     };
   }
@@ -836,9 +1384,12 @@ window.ElevatorAnalytics = (() => {
     const { ctx, w, h } = p;
     const activeBank = opts.activeBank != null ? opts.activeBank : -1;
     const selectedCar = opts.selectedCar != null ? opts.selectedCar : -1;
+    const tickOffset = run.tickOffset || 0;
+    const minTickAxis = opts.minTickAxis != null ? opts.minTickAxis : tickOffset;
     const maxTickAxis = opts.maxTickAxis != null ? opts.maxTickAxis : run.maxTick;
-    const clampedU = Math.max(0, Math.min(run.maxTick, u));
-    const sharedU = Math.max(0, Math.min(maxTickAxis, u));
+    const spanTicks = Math.max(1, maxTickAxis - minTickAxis);
+    const clampedU = Math.max(tickOffset, Math.min(run.maxTick, u));
+    const sharedU = Math.max(minTickAxis, Math.min(maxTickAxis, u));
 
     const padL = 30;
     const padR = 10;
@@ -846,7 +1397,7 @@ window.ElevatorAnalytics = (() => {
     const padB = 18;
     const pw = Math.max(30, w - padL - padR);
     const ph = Math.max(24, h - padT - padB);
-    const xDenom = Math.max(1, maxTickAxis);
+    const xDenom = spanTicks;
     const yDenom = Math.max(1, run.numFloors - 1);
 
     // Subtle horizontal floor reference lines
@@ -872,10 +1423,10 @@ window.ElevatorAnalytics = (() => {
     }
 
     // X-axis tick labels
-    const tickMarks = maxTickAxis === 0 ? [0] : [0, 0.25, 0.5, 0.75, 1];
+    const tickMarks = maxTickAxis <= minTickAxis ? [0] : [0, 0.25, 0.5, 0.75, 1];
     for (let k = 0; k < tickMarks.length; k++) {
       const frac = tickMarks[k];
-      const tk = Math.round(frac * maxTickAxis);
+      const tk = Math.round(minTickAxis + frac * (maxTickAxis - minTickAxis));
       const x = padL + frac * pw;
       ctx.fillStyle = "#64748b";
       ctx.font = "600 9px ui-monospace, SFMono-Regular, Menlo, monospace";
@@ -910,10 +1461,13 @@ window.ElevatorAnalytics = (() => {
     }
 
     const usePerCarColors = run.numBanks === 1 && run.numElevators <= 12;
+    const tStart = Math.max(tickOffset, minTickAxis);
     const t0 = Math.min(run.maxTick, Math.floor(clampedU));
     const t1 = Math.min(run.maxTick, t0 + 1);
+    const slot0 = Math.max(0, Math.min(Math.max(0, run.numTicks - 1), t0 - tickOffset));
+    const slot1 = Math.max(0, Math.min(Math.max(0, run.numTicks - 1), t1 - tickOffset));
     const alpha = clampedU - t0;
-    const tStep = Math.max(1, Math.floor(Math.max(t0, maxTickAxis) / 280));
+    const tStep = Math.max(1, Math.floor(Math.max(t0 - tStart, maxTickAxis - minTickAxis) / 280));
     const largeFleet = cars.length > 16;
     const veryLargeFleet = cars.length > 24;
 
@@ -946,28 +1500,37 @@ window.ElevatorAnalytics = (() => {
           ? 0.42
           : 0.68;
 
-      const fEnd = run.floorArr[t0 * run.numElevators + e] +
-        (run.floorArr[t1 * run.numElevators + e] - run.floorArr[t0 * run.numElevators + e]) * alpha;
-      const xEnd = padL + (run.maxTick === 0 ? 0 : (clampedU / xDenom) * pw);
+      const fEnd =
+        run.floorArr[slot0 * run.numElevators + e] +
+        (run.floorArr[slot1 * run.numElevators + e] - run.floorArr[slot0 * run.numElevators + e]) *
+          alpha;
+      const xEnd =
+        padL + (maxTickAxis <= minTickAxis ? 0 : ((clampedU - minTickAxis) / xDenom) * pw);
       const yEnd = padT + ph * (1 - (fEnd - 1) / yDenom);
 
-      if (t0 === 0 && alpha < 1e-4) {
+      if (t0 <= tStart && alpha < 1e-4) {
         ctx.fillStyle = isSel ? "#ffffff" : baseColor;
         ctx.beginPath();
         ctx.arc(xEnd, yEnd, isSel ? 3.5 : 2.5, 0, Math.PI * 2);
         ctx.fill();
       } else {
         ctx.beginPath();
-        for (let t = 0; t <= t0; t += tStep) {
-          const x = padL + (t / xDenom) * pw;
-          const fl = run.floorArr[t * run.numElevators + e];
+        let moved = false;
+        for (let t = tStart; t <= t0; t += tStep) {
+          const sl = Math.max(0, Math.min(run.numTicks - 1, t - tickOffset));
+          const x = padL + ((t - minTickAxis) / xDenom) * pw;
+          const fl = run.floorArr[sl * run.numElevators + e];
           const y = padT + ph * (1 - (fl - 1) / yDenom);
-          if (t === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
+          if (!moved) {
+            ctx.moveTo(x, y);
+            moved = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
         }
-        if (t0 % tStep !== 0) {
-          const xLast = padL + (t0 / xDenom) * pw;
-          const flLast = run.floorArr[t0 * run.numElevators + e];
+        if ((t0 - tStart) % tStep !== 0) {
+          const xLast = padL + ((t0 - minTickAxis) / xDenom) * pw;
+          const flLast = run.floorArr[slot0 * run.numElevators + e];
           ctx.lineTo(xLast, padT + ph * (1 - (flLast - 1) / yDenom));
         }
         if (alpha > 1e-4) {
@@ -986,8 +1549,8 @@ window.ElevatorAnalytics = (() => {
     ctx.globalAlpha = 1.0;
 
     // Subtle shaded region after run.maxTick when plotted on a longer shared comparison axis
-    if (maxTickAxis > run.maxTick && maxTickAxis > 0) {
-      const endX = padL + (run.maxTick / xDenom) * pw;
+    if (!run.isLive && maxTickAxis > run.maxTick && maxTickAxis > minTickAxis) {
+      const endX = padL + ((run.maxTick - minTickAxis) / xDenom) * pw;
       ctx.fillStyle = "rgba(15, 23, 42, 0.42)";
       ctx.fillRect(endX, padT, Math.max(0, w - padR - endX), ph);
       ctx.save();
@@ -1002,7 +1565,8 @@ window.ElevatorAnalytics = (() => {
     }
 
     // Crisp vertical playhead line (aligned to shared axis in comparison mode)
-    const px = padL + (maxTickAxis === 0 ? 0 : (sharedU / xDenom) * pw);
+    const px =
+      padL + (maxTickAxis <= minTickAxis ? 0 : ((sharedU - minTickAxis) / xDenom) * pw);
     ctx.strokeStyle = "#f8fafc";
     ctx.lineWidth = 1.3;
     ctx.beginPath();
@@ -1017,6 +1581,8 @@ window.ElevatorAnalytics = (() => {
       plotLeft: padL,
       plotRight: w - padR,
       plotWidth: pw,
+      minTickAxis,
+      maxTickAxis,
     };
   }
 
@@ -1124,9 +1690,11 @@ window.ElevatorAnalytics = (() => {
     if (!p) return null;
     const { ctx, w, h } = p;
     const activeBank = opts.activeBank != null ? opts.activeBank : -1;
+    const tickOffset = run.tickOffset || 0;
+    const minTickAxis = opts.minTickAxis != null ? opts.minTickAxis : tickOffset;
     const maxTickAxis = opts.maxTickAxis != null ? opts.maxTickAxis : run.maxTick;
-    const clampedU = Math.max(0, Math.min(run.maxTick, u));
-    const sharedU = Math.max(0, Math.min(maxTickAxis, u));
+    const spanTicks = Math.max(1, maxTickAxis - minTickAxis);
+    const sharedU = Math.max(minTickAxis, Math.min(maxTickAxis, u));
 
     const padL = 24;
     const padR = 8;
@@ -1134,7 +1702,7 @@ window.ElevatorAnalytics = (() => {
     const padB = 18;
     const pw = Math.max(24, w - padL - padR);
     const ph = Math.max(20, h - padT - padB);
-    const xDenom = Math.max(1, maxTickAxis);
+    const xDenom = spanTicks;
 
     const queueArr =
       activeBank >= 0 && run.waitDepthByBankPerTick[activeBank]
@@ -1156,6 +1724,8 @@ window.ElevatorAnalytics = (() => {
     );
 
     const tStep = run.numTicks > 900 ? Math.max(2, Math.floor(run.numTicks / 450)) : 1;
+    const lastSlot = Math.max(0, run.numTicks - 1);
+    const singlePoint = run.numTicks <= 1 || maxTickAxis <= minTickAxis;
 
     // Waiting queue area
     ctx.fillStyle = "rgba(245, 158, 11, 0.22)";
@@ -1163,39 +1733,44 @@ window.ElevatorAnalytics = (() => {
     ctx.lineWidth = 1.4;
     ctx.beginPath();
     ctx.moveTo(padL, padT + ph);
-    if (run.maxTick === 0) {
+    if (singlePoint) {
       const y0 = padT + ph * (1 - (queueArr[0] || 0) / maxQ);
       ctx.lineTo(padL, y0);
       ctx.lineTo(padL + pw, y0);
     } else {
-      for (let t = 0; t < run.numTicks; t += tStep) {
-        const x = padL + (t / xDenom) * pw;
-        const y = padT + ph * (1 - queueArr[t] / maxQ);
+      for (let s = 0; s < run.numTicks; s += tStep) {
+        const tAbs = tickOffset + s;
+        const x = padL + ((tAbs - minTickAxis) / xDenom) * pw;
+        const y = padT + ph * (1 - queueArr[s] / maxQ);
         ctx.lineTo(x, y);
       }
-      const xEnd = padL + (run.maxTick / xDenom) * pw;
-      ctx.lineTo(xEnd, padT + ph * (1 - queueArr[run.maxTick] / maxQ));
+      const xEnd = padL + ((run.maxTick - minTickAxis) / xDenom) * pw;
+      ctx.lineTo(xEnd, padT + ph * (1 - queueArr[lastSlot] / maxQ));
     }
-    ctx.lineTo(padL + (run.maxTick === 0 ? pw : (run.maxTick / xDenom) * pw), padT + ph);
+    ctx.lineTo(
+      padL + (singlePoint ? pw : ((run.maxTick - minTickAxis) / xDenom) * pw),
+      padT + ph
+    );
     ctx.closePath();
     ctx.fill();
 
     // Waiting queue stroke
     ctx.beginPath();
-    if (run.maxTick === 0) {
+    if (singlePoint) {
       const y0 = padT + ph * (1 - (queueArr[0] || 0) / maxQ);
       ctx.moveTo(padL, y0);
       ctx.lineTo(padL + pw, y0);
     } else {
-      for (let t = 0; t < run.numTicks; t += tStep) {
-        const x = padL + (t / xDenom) * pw;
-        const y = padT + ph * (1 - queueArr[t] / maxQ);
-        if (t === 0) ctx.moveTo(x, y);
+      for (let s = 0; s < run.numTicks; s += tStep) {
+        const tAbs = tickOffset + s;
+        const x = padL + ((tAbs - minTickAxis) / xDenom) * pw;
+        const y = padT + ph * (1 - queueArr[s] / maxQ);
+        if (s === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
       ctx.lineTo(
-        padL + (run.maxTick / xDenom) * pw,
-        padT + ph * (1 - queueArr[run.maxTick] / maxQ)
+        padL + ((run.maxTick - minTickAxis) / xDenom) * pw,
+        padT + ph * (1 - queueArr[lastSlot] / maxQ)
       );
     }
     ctx.stroke();
@@ -1204,28 +1779,30 @@ window.ElevatorAnalytics = (() => {
     ctx.strokeStyle = "#38bdf8";
     ctx.lineWidth = 1.25;
     ctx.beginPath();
-    if (run.maxTick === 0) {
+    if (singlePoint) {
       const util0 = (activeArr[0] || 0) / carDenom;
       const y0 = padT + ph * (1 - util0);
       ctx.moveTo(padL, y0);
       ctx.lineTo(padL + pw, y0);
     } else {
-      for (let t = 0; t < run.numTicks; t += tStep) {
-        const x = padL + (t / xDenom) * pw;
-        const util = activeArr[t] / carDenom;
+      for (let s = 0; s < run.numTicks; s += tStep) {
+        const tAbs = tickOffset + s;
+        const x = padL + ((tAbs - minTickAxis) / xDenom) * pw;
+        const util = activeArr[s] / carDenom;
         const y = padT + ph * (1 - util);
-        if (t === 0) ctx.moveTo(x, y);
+        if (s === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
       ctx.lineTo(
-        padL + (run.maxTick / xDenom) * pw,
-        padT + ph * (1 - activeArr[run.maxTick] / carDenom)
+        padL + ((run.maxTick - minTickAxis) / xDenom) * pw,
+        padT + ph * (1 - activeArr[lastSlot] / carDenom)
       );
     }
     ctx.stroke();
 
     // Playhead
-    const px = padL + (maxTickAxis === 0 ? 0 : (sharedU / xDenom) * pw);
+    const px =
+      padL + (maxTickAxis <= minTickAxis ? 0 : ((sharedU - minTickAxis) / xDenom) * pw);
     ctx.strokeStyle = "#f8fafc";
     ctx.lineWidth = 1.2;
     ctx.beginPath();
@@ -1250,12 +1827,18 @@ window.ElevatorAnalytics = (() => {
 
     ctx.fillStyle = "#64748b";
     ctx.textAlign = "left";
-    ctx.fillText("t0", padL, h - 4);
+    ctx.fillText(`t${minTickAxis}`, padL, h - 4);
     ctx.textAlign = "right";
     ctx.fillText(`t${maxTickAxis}`, w - padR, h - 4);
 
     ctx.restore();
-    return { plotLeft: padL, plotRight: w - padR, plotWidth: pw };
+    return {
+      plotLeft: padL,
+      plotRight: w - padR,
+      plotWidth: pw,
+      minTickAxis,
+      maxTickAxis,
+    };
   }
 
   function drawShaftMatrix(canvas, run, u, snapshot, opts = {}) {
@@ -1271,9 +1854,12 @@ window.ElevatorAnalytics = (() => {
         (run.shafts[rawSelectedCar] && run.shafts[rawSelectedCar].bank_id === activeBank))
         ? rawSelectedCar
         : -1;
-    const clampedU = Math.max(0, Math.min(run.maxTick, u));
+    const tickOffset = run.tickOffset || 0;
+    const clampedU = Math.max(tickOffset, Math.min(run.maxTick, u));
     const t0 = Math.min(run.maxTick, Math.floor(clampedU));
     const t1 = Math.min(run.maxTick, t0 + 1);
+    const slot0 = Math.max(0, Math.min(Math.max(0, run.numTicks - 1), t0 - tickOffset));
+    const slot1 = Math.max(0, Math.min(Math.max(0, run.numTicks - 1), t1 - tickOffset));
     const alpha = clampedU - t0;
 
     const padL = 30;
@@ -1377,14 +1963,14 @@ window.ElevatorAnalytics = (() => {
         ctx.stroke();
 
         // Car interpolated position & status
-        const f0 = run.floorArr[t0 * run.numElevators + e];
-        const f1 = run.floorArr[t1 * run.numElevators + e];
+        const f0 = run.floorArr[slot0 * run.numElevators + e];
+        const f1 = run.floorArr[slot1 * run.numElevators + e];
         const fl = f0 + (f1 - f0) * alpha;
-        const load = run.loadArr[t0 * run.numElevators + e];
-        const dc = run.doorArr[t0 * run.numElevators + e];
-        const dir = run.dirArr[t0 * run.numElevators + e];
+        const load = run.loadArr[slot0 * run.numElevators + e];
+        const dc = run.doorArr[slot0 * run.numElevators + e];
+        const dir = run.dirArr[slot0 * run.numElevators + e];
         const hasZeroDwell =
-          run.phaseRuns.zeroDwellFlash[e][t0] === 1 && (f0 === f1 || alpha < 0.25);
+          run.phaseRuns.zeroDwellFlash[e][slot0] === 1 && (f0 === f1 || alpha < 0.25);
 
         const carH = Math.max(5, Math.min(26, floorStep * 0.9));
         const carW = Math.max(3, Math.min(44, colW - 2));
@@ -1510,6 +2096,17 @@ window.ElevatorAnalytics = (() => {
     const splitTabWorst = document.getElementById("split-tab-worst");
     const analyticsRoot = document.getElementById("analytics-workspace");
 
+    const cleanups = [];
+    const on = (target, type, handler) => {
+      if (!target || typeof target.addEventListener !== "function") return;
+      target.addEventListener(type, handler);
+      cleanups.push(() => {
+        if (typeof target.removeEventListener === "function") {
+          target.removeEventListener(type, handler);
+        }
+      });
+    };
+
     const ui = {
       histMetric: "wait",
       splitTableTab: "banks",
@@ -1521,8 +2118,8 @@ window.ElevatorAnalytics = (() => {
       lastViewMode: "",
       latestSnapshot: null,
       matrixHit: { carBoxes: [], bankHeaders: [], queueBars: [] },
-      tsPlot: { plotLeft: 30, plotWidth: 100 },
-      trendPlot: { plotLeft: 24, plotWidth: 100 },
+      tsPlot: { plotLeft: 30, plotWidth: 100, minTickAxis: 0, maxTickAxis: run.maxTick },
+      trendPlot: { plotLeft: 24, plotWidth: 100, minTickAxis: 0, maxTickAxis: run.maxTick },
     };
 
     function setHistMetric(metric) {
@@ -1542,10 +2139,10 @@ window.ElevatorAnalytics = (() => {
       if (analyticsRoot) analyticsRoot.dataset.splitTable = ui.splitTableTab;
     }
 
-    if (tabWait) tabWait.addEventListener("click", () => setHistMetric("wait"));
-    if (tabTotal) tabTotal.addEventListener("click", () => setHistMetric("total"));
-    if (splitTabBanks) splitTabBanks.addEventListener("click", () => setSplitTableTab("banks"));
-    if (splitTabWorst) splitTabWorst.addEventListener("click", () => setSplitTableTab("worst"));
+    on(tabWait, "click", () => setHistMetric("wait"));
+    on(tabTotal, "click", () => setHistMetric("total"));
+    on(splitTabBanks, "click", () => setSplitTableTab("banks"));
+    on(splitTabWorst, "click", () => setSplitTableTab("worst"));
     setSplitTableTab("banks");
 
     // Click & drag scrubbing on Time-Space and Queue Trend canvases
@@ -1553,14 +2150,16 @@ window.ElevatorAnalytics = (() => {
       if (!canvas) return;
       let dragging = false;
       const scrubFromEvent = (ev) => {
-        if (run.maxTick <= 0) return;
-        const rect = canvas.getBoundingClientRect();
         const plot = getPlot();
+        const minT = plot.minTickAxis != null ? plot.minTickAxis : run.tickOffset || 0;
+        const maxT = plot.maxTickAxis != null ? plot.maxTickAxis : run.maxTick;
+        if (maxT <= minT) return;
+        const rect = canvas.getBoundingClientRect();
         const x = ev.clientX - rect.left;
         const frac = Math.max(0, Math.min(1, (x - plot.plotLeft) / Math.max(1, plot.plotWidth)));
-        onScrub(frac * run.maxTick);
+        onScrub(minT + frac * (maxT - minT));
       };
-      canvas.addEventListener("pointerdown", (ev) => {
+      on(canvas, "pointerdown", (ev) => {
         dragging = true;
         if (canvas.setPointerCapture) {
           try {
@@ -1571,15 +2170,15 @@ window.ElevatorAnalytics = (() => {
         }
         scrubFromEvent(ev);
       });
-      canvas.addEventListener("pointermove", (ev) => {
+      on(canvas, "pointermove", (ev) => {
         if (dragging) scrubFromEvent(ev);
       });
       const stopDrag = () => {
         dragging = false;
       };
-      canvas.addEventListener("pointerup", stopDrag);
-      canvas.addEventListener("pointercancel", stopDrag);
-      window.addEventListener("pointerup", stopDrag);
+      on(canvas, "pointerup", stopDrag);
+      on(canvas, "pointercancel", stopDrag);
+      on(window, "pointerup", stopDrag);
     }
 
     attachScrubbing(tsCanvas, () => ui.tsPlot);
@@ -1599,7 +2198,7 @@ window.ElevatorAnalytics = (() => {
         hoverTip.style.top = `${top}px`;
       };
 
-      matrixCanvas.addEventListener("mousemove", (ev) => {
+      on(matrixCanvas, "mousemove", (ev) => {
         const rect = matrixCanvas.getBoundingClientRect();
         const mx = ev.clientX - rect.left;
         const my = ev.clientY - rect.top;
@@ -1649,11 +2248,11 @@ window.ElevatorAnalytics = (() => {
         if (hoverTip) hoverTip.style.display = "none";
       });
 
-      matrixCanvas.addEventListener("mouseleave", () => {
+      on(matrixCanvas, "mouseleave", () => {
         if (hoverTip) hoverTip.style.display = "none";
       });
 
-      matrixCanvas.addEventListener("click", (ev) => {
+      on(matrixCanvas, "click", (ev) => {
         const rect = matrixCanvas.getBoundingClientRect();
         const mx = ev.clientX - rect.left;
         const my = ev.clientY - rect.top;
@@ -1698,12 +2297,20 @@ window.ElevatorAnalytics = (() => {
           snap.p95Total != null ? `p95 ${Math.round(snap.p95Total)}t` : "p95 —";
       }
 
-      if (kpiDone) kpiDone.textContent = `${snap.doneTotal}/${snap.scopedTotalPax}`;
+      if (kpiDone) {
+        kpiDone.textContent = run.isLive
+          ? String(snap.doneTotal)
+          : `${snap.doneTotal}/${snap.scopedTotalPax}`;
+      }
       if (kpiDonePct) {
-        kpiDonePct.textContent =
-          snap.scopedTotalPax > 0
-            ? `${Math.round((snap.doneTotal / snap.scopedTotalPax) * 100)}%`
-            : "—";
+        if (run.isLive) {
+          kpiDonePct.textContent = `${(snap.throughputPer100 || 0).toFixed(1)}/100t`;
+        } else {
+          kpiDonePct.textContent =
+            snap.scopedTotalPax > 0
+              ? `${Math.round((snap.doneTotal / snap.scopedTotalPax) * 100)}%`
+              : "—";
+        }
       }
 
       if (kpiQueue) kpiQueue.textContent = String(snap.waitingTotal);
@@ -1832,7 +2439,8 @@ window.ElevatorAnalytics = (() => {
         return;
       }
 
-      const t0 = Math.min(run.maxTick, Math.max(0, Math.floor(u)));
+      const tickOffset = run.tickOffset || 0;
+      const t0 = Math.min(run.maxTick, Math.max(tickOffset, Math.floor(u)));
       const needsHeavyUpdate =
         force ||
         ui.lastSnapT0 !== t0 ||
@@ -1862,24 +2470,36 @@ window.ElevatorAnalytics = (() => {
           (run.shafts[selectedCar] && run.shafts[selectedCar].bank_id === activeBank))
           ? selectedCar
           : -1;
-      const tsMeta = drawTimeSpace(tsCanvas, run, u, { activeBank, selectedCar });
+      const tsMeta = drawTimeSpace(tsCanvas, run, u, {
+        activeBank,
+        selectedCar,
+        minTickAxis: tickOffset,
+        maxTickAxis: run.maxTick,
+      });
       if (tsMeta) {
         ui.tsPlot = tsMeta;
         if (tsSubEl && needsHeavyUpdate) {
+          const suffix = run.isLive
+            ? `live ${run.liveWindowTicks}t window`
+            : "drag to scrub";
           if (effectiveSelectedCar >= 0 && run.shafts[effectiveSelectedCar]) {
             const bShort = run.banks[run.shafts[effectiveSelectedCar].bank_id].short;
-            tsSubEl.textContent = `E${effectiveSelectedCar} (${bShort}) · drag to scrub`;
+            tsSubEl.textContent = `E${effectiveSelectedCar} (${bShort}) · ${suffix}`;
           } else if (activeBank >= 0 && run.banks[activeBank]) {
-            tsSubEl.textContent = `${run.banks[activeBank].short} (${tsMeta.carsDrawn} cars) · drag to scrub`;
+            tsSubEl.textContent = `${run.banks[activeBank].short} (${tsMeta.carsDrawn} cars) · ${suffix}`;
           } else if (run.numBanks > 1) {
-            tsSubEl.textContent = `All ${tsMeta.carsDrawn} cars (${run.numBanks} banks) · drag to scrub`;
+            tsSubEl.textContent = `All ${tsMeta.carsDrawn} cars (${run.numBanks} banks) · ${suffix}`;
           } else {
-            tsSubEl.textContent = `All ${tsMeta.carsDrawn} cars · drag to scrub`;
+            tsSubEl.textContent = `All ${tsMeta.carsDrawn} cars · ${suffix}`;
           }
         }
       }
 
-      const trendMeta = drawQueueTrend(trendCanvas, run, u, { activeBank });
+      const trendMeta = drawQueueTrend(trendCanvas, run, u, {
+        activeBank,
+        minTickAxis: tickOffset,
+        maxTickAxis: run.maxTick,
+      });
       if (trendMeta) ui.trendPlot = trendMeta;
 
       if (viewMode === "dashboard" && matrixCanvas && ui.latestSnapshot) {
@@ -1899,12 +2519,19 @@ window.ElevatorAnalytics = (() => {
       });
     }
 
+    function dispose() {
+      for (let i = 0; i < cleanups.length; i++) cleanups[i]();
+      cleanups.length = 0;
+      if (hoverTip) hoverTip.style.display = "none";
+    }
+
     return {
       update,
       resize,
       setHistMetric,
       setSplitTableTab,
       getLatestSnapshot: () => ui.latestSnapshot,
+      dispose,
     };
   }
 
@@ -2068,9 +2695,14 @@ window.ElevatorAnalytics = (() => {
     const p = prepCanvas(canvas);
     if (!p) return null;
     const { ctx, w, h } = p;
+    const minTickAxis =
+      opts.minTickAxis != null
+        ? opts.minTickAxis
+        : Math.min(runA.tickOffset || 0, runB.tickOffset || 0);
     const maxTickAxis =
       opts.maxTickAxis != null ? opts.maxTickAxis : Math.max(runA.maxTick, runB.maxTick);
-    const sharedU = Math.max(0, Math.min(maxTickAxis, u));
+    const spanTicks = Math.max(1, maxTickAxis - minTickAxis);
+    const sharedU = Math.max(minTickAxis, Math.min(maxTickAxis, u));
 
     const padL = 24;
     const padR = 8;
@@ -2078,31 +2710,35 @@ window.ElevatorAnalytics = (() => {
     const padB = 18;
     const pw = Math.max(24, w - padL - padR);
     const ph = Math.max(20, h - padT - padB);
-    const xDenom = Math.max(1, maxTickAxis);
+    const xDenom = spanTicks;
     const maxQ = Math.max(1, runA.maxQueueDepth, runB.maxQueueDepth);
 
     const drawSeries = (run, fillRgba, strokeHex) => {
       const qArr = run.waitDepthPerTick;
+      const tickOff = run.tickOffset || 0;
+      const lastSlot = Math.max(0, run.numTicks - 1);
       const tStep = run.numTicks > 900 ? Math.max(2, Math.floor(run.numTicks / 450)) : 1;
+      const singlePoint = run.numTicks <= 1 || maxTickAxis <= minTickAxis;
 
       // Translucent area fill
       ctx.fillStyle = fillRgba;
       ctx.beginPath();
       ctx.moveTo(padL, padT + ph);
-      if (run.maxTick === 0) {
+      if (singlePoint) {
         const y0 = padT + ph * (1 - (qArr[0] || 0) / maxQ);
-        const xEnd = maxTickAxis === 0 ? padL + pw : padL;
+        const xEnd = maxTickAxis <= minTickAxis ? padL + pw : padL;
         ctx.lineTo(padL, y0);
         ctx.lineTo(xEnd, y0);
         ctx.lineTo(xEnd, padT + ph);
       } else {
-        for (let t = 0; t < run.numTicks; t += tStep) {
-          const x = padL + (t / xDenom) * pw;
-          const y = padT + ph * (1 - qArr[t] / maxQ);
+        for (let s = 0; s < run.numTicks; s += tStep) {
+          const tAbs = tickOff + s;
+          const x = padL + ((tAbs - minTickAxis) / xDenom) * pw;
+          const y = padT + ph * (1 - qArr[s] / maxQ);
           ctx.lineTo(x, y);
         }
-        const xEnd = padL + (run.maxTick / xDenom) * pw;
-        ctx.lineTo(xEnd, padT + ph * (1 - qArr[run.maxTick] / maxQ));
+        const xEnd = padL + ((run.maxTick - minTickAxis) / xDenom) * pw;
+        ctx.lineTo(xEnd, padT + ph * (1 - qArr[lastSlot] / maxQ));
         ctx.lineTo(xEnd, padT + ph);
       }
       ctx.closePath();
@@ -2112,27 +2748,28 @@ window.ElevatorAnalytics = (() => {
       ctx.strokeStyle = strokeHex;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      if (run.maxTick === 0) {
+      if (singlePoint) {
         const y0 = padT + ph * (1 - (qArr[0] || 0) / maxQ);
         ctx.moveTo(padL, y0);
-        ctx.lineTo(maxTickAxis === 0 ? padL + pw : padL + 2, y0);
+        ctx.lineTo(maxTickAxis <= minTickAxis ? padL + pw : padL + 2, y0);
       } else {
-        for (let t = 0; t < run.numTicks; t += tStep) {
-          const x = padL + (t / xDenom) * pw;
-          const y = padT + ph * (1 - qArr[t] / maxQ);
-          if (t === 0) ctx.moveTo(x, y);
+        for (let s = 0; s < run.numTicks; s += tStep) {
+          const tAbs = tickOff + s;
+          const x = padL + ((tAbs - minTickAxis) / xDenom) * pw;
+          const y = padT + ph * (1 - qArr[s] / maxQ);
+          if (s === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         }
         ctx.lineTo(
-          padL + (run.maxTick / xDenom) * pw,
-          padT + ph * (1 - qArr[run.maxTick] / maxQ)
+          padL + ((run.maxTick - minTickAxis) / xDenom) * pw,
+          padT + ph * (1 - qArr[lastSlot] / maxQ)
         );
       }
       ctx.stroke();
 
       // End-of-run marker when shorter than shared timeline
-      if (maxTickAxis > run.maxTick && maxTickAxis > 0) {
-        const endX = padL + (run.maxTick / xDenom) * pw;
+      if (!run.isLive && maxTickAxis > run.maxTick && maxTickAxis > minTickAxis) {
+        const endX = padL + ((run.maxTick - minTickAxis) / xDenom) * pw;
         ctx.save();
         ctx.setLineDash([2, 2]);
         ctx.strokeStyle = strokeHex;
@@ -2150,7 +2787,8 @@ window.ElevatorAnalytics = (() => {
     drawSeries(runB, "rgba(245, 158, 11, 0.16)", RUN_B_HEX);
 
     // Shared playhead
-    const px = padL + (maxTickAxis === 0 ? 0 : (sharedU / xDenom) * pw);
+    const px =
+      padL + (maxTickAxis <= minTickAxis ? 0 : ((sharedU - minTickAxis) / xDenom) * pw);
     ctx.strokeStyle = "#f8fafc";
     ctx.lineWidth = 1.2;
     ctx.beginPath();
@@ -2161,8 +2799,10 @@ window.ElevatorAnalytics = (() => {
     // Live queue counts at current clamped ticks
     const tA = Math.min(runA.maxTick, Math.floor(sharedU));
     const tB = Math.min(runB.maxTick, Math.floor(sharedU));
-    const qA = runA.waitDepthPerTick[tA] || 0;
-    const qB = runB.waitDepthPerTick[tB] || 0;
+    const slotA = Math.max(0, Math.min(runA.numTicks - 1, tA - (runA.tickOffset || 0)));
+    const slotB = Math.max(0, Math.min(runB.numTicks - 1, tB - (runB.tickOffset || 0)));
+    const qA = runA.waitDepthPerTick[slotA] || 0;
+    const qB = runB.waitDepthPerTick[slotB] || 0;
 
     // Axis labels + legend
     ctx.fillStyle = "#64748b";
@@ -2181,12 +2821,18 @@ window.ElevatorAnalytics = (() => {
 
     ctx.fillStyle = "#64748b";
     ctx.textAlign = "left";
-    ctx.fillText("t0", padL, h - 4);
+    ctx.fillText(`t${minTickAxis}`, padL, h - 4);
     ctx.textAlign = "right";
     ctx.fillText(`t${maxTickAxis}`, w - padR, h - 4);
 
     ctx.restore();
-    return { plotLeft: padL, plotRight: w - padR, plotWidth: pw };
+    return {
+      plotLeft: padL,
+      plotRight: w - padR,
+      plotWidth: pw,
+      minTickAxis,
+      maxTickAxis,
+    };
   }
 
   // ---- Comparison-Mode UI Controller ----
@@ -2225,10 +2871,23 @@ window.ElevatorAnalytics = (() => {
   function createComparisonController(runA, runB, options = {}) {
     const labelA = options.labelA || `${runA.dispatcher} / ${runA.idlePolicy}`;
     const labelB = options.labelB || `${runB.dispatcher} / ${runB.idlePolicy}`;
-    const sharedMaxTick =
-      options.maxTick != null ? options.maxTick : Math.max(runA.maxTick, runB.maxTick);
+    const fixedMaxTick = options.maxTick != null && !runA.isLive && !runB.isLive ? options.maxTick : null;
+    const getSharedMinTick = () => Math.min(runA.tickOffset || 0, runB.tickOffset || 0);
+    const getSharedMaxTick = () =>
+      fixedMaxTick != null ? fixedMaxTick : Math.max(runA.maxTick, runB.maxTick);
     const onScrub = options.onScrub || (() => {});
     const onSelectCar = options.onSelectCar || (() => {});
+
+    const cleanups = [];
+    const on = (target, type, handler) => {
+      if (!target || typeof target.addEventListener !== "function") return;
+      target.addEventListener(type, handler);
+      cleanups.push(() => {
+        if (typeof target.removeEventListener === "function") {
+          target.removeEventListener(type, handler);
+        }
+      });
+    };
 
     const matrixACanvas = document.getElementById("cmp-matrix-a-canvas");
     const matrixBCanvas = document.getElementById("cmp-matrix-b-canvas");
@@ -2292,22 +2951,24 @@ window.ElevatorAnalytics = (() => {
       }
     }
 
-    if (tabWait) tabWait.addEventListener("click", () => setHistMetric("wait"));
-    if (tabTotal) tabTotal.addEventListener("click", () => setHistMetric("total"));
+    on(tabWait, "click", () => setHistMetric("wait"));
+    on(tabTotal, "click", () => setHistMetric("total"));
 
     // Synchronized click & drag scrubbing on both Time-Space charts and Queue Trend chart
     function attachSharedScrubbing(canvas, getPlot) {
       if (!canvas) return;
       let dragging = false;
       const scrubFromEvent = (ev) => {
-        if (sharedMaxTick <= 0) return;
-        const rect = canvas.getBoundingClientRect();
         const plot = getPlot();
+        const minT = plot.minTickAxis != null ? plot.minTickAxis : getSharedMinTick();
+        const maxT = plot.maxTickAxis != null ? plot.maxTickAxis : getSharedMaxTick();
+        if (maxT <= minT) return;
+        const rect = canvas.getBoundingClientRect();
         const x = ev.clientX - rect.left;
         const frac = Math.max(0, Math.min(1, (x - plot.plotLeft) / Math.max(1, plot.plotWidth)));
-        onScrub(frac * sharedMaxTick);
+        onScrub(minT + frac * (maxT - minT));
       };
-      canvas.addEventListener("pointerdown", (ev) => {
+      on(canvas, "pointerdown", (ev) => {
         dragging = true;
         if (canvas.setPointerCapture) {
           try {
@@ -2318,15 +2979,15 @@ window.ElevatorAnalytics = (() => {
         }
         scrubFromEvent(ev);
       });
-      canvas.addEventListener("pointermove", (ev) => {
+      on(canvas, "pointermove", (ev) => {
         if (dragging) scrubFromEvent(ev);
       });
       const stopDrag = () => {
         dragging = false;
       };
-      canvas.addEventListener("pointerup", stopDrag);
-      canvas.addEventListener("pointercancel", stopDrag);
-      window.addEventListener("pointerup", stopDrag);
+      on(canvas, "pointerup", stopDrag);
+      on(canvas, "pointercancel", stopDrag);
+      on(window, "pointerup", stopDrag);
     }
 
     attachSharedScrubbing(tsACanvas, () => ui.tsPlotA);
@@ -2347,13 +3008,13 @@ window.ElevatorAnalytics = (() => {
         hoverTip.style.left = `${left}px`;
         hoverTip.style.top = `${top}px`;
       };
-      canvas.addEventListener("mousemove", (ev) => {
+      on(canvas, "mousemove", (ev) => {
         const rect = canvas.getBoundingClientRect();
         const mx = ev.clientX - rect.left;
         const my = ev.clientY - rect.top;
         const hit = getHit();
         const boxes = hit.carBoxes;
-        const runU = Math.max(0, Math.min(run.maxTick, ui.lastTick));
+        const runU = Math.max(run.tickOffset || 0, Math.min(run.maxTick, ui.lastTick));
         for (let i = 0; i < boxes.length; i++) {
           const box = boxes[i];
           if (mx >= box.x && mx <= box.x + box.w && my >= box.y && my <= box.y + box.h) {
@@ -2393,10 +3054,10 @@ window.ElevatorAnalytics = (() => {
         }
         if (hoverTip) hoverTip.style.display = "none";
       });
-      canvas.addEventListener("mouseleave", () => {
+      on(canvas, "mouseleave", () => {
         if (hoverTip) hoverTip.style.display = "none";
       });
-      canvas.addEventListener("click", (ev) => {
+      on(canvas, "click", (ev) => {
         const rect = canvas.getBoundingClientRect();
         const mx = ev.clientX - rect.left;
         const my = ev.clientY - rect.top;
@@ -2464,8 +3125,8 @@ window.ElevatorAnalytics = (() => {
       );
       setKpiCard(
         "cmp-kpi-done",
-        `${snapA.doneTotal}/${snapA.totalPax}`,
-        `${snapB.doneTotal}/${snapB.totalPax}`,
+        runA.isLive ? String(snapA.doneTotal) : `${snapA.doneTotal}/${snapA.totalPax}`,
+        runB.isLive ? String(snapB.doneTotal) : `${snapB.doneTotal}/${snapB.totalPax}`,
         deltas.doneTotal,
         "",
         0,
@@ -2621,8 +3282,8 @@ window.ElevatorAnalytics = (() => {
     }
 
     function syncDoneBadges(u) {
-      const doneA = u > runA.maxTick + 1e-4;
-      const doneB = u > runB.maxTick + 1e-4;
+      const doneA = !runA.isLive && u > runA.maxTick + 1e-4;
+      const doneB = !runB.isLive && u > runB.maxTick + 1e-4;
       if (doneA === ui.lastDoneA && doneB === ui.lastDoneB) return;
       ui.lastDoneA = doneA;
       ui.lastDoneB = doneB;
@@ -2646,8 +3307,10 @@ window.ElevatorAnalytics = (() => {
         return;
       }
 
-      const uA = Math.max(0, Math.min(runA.maxTick, u));
-      const uB = Math.max(0, Math.min(runB.maxTick, u));
+      const curMinTick = getSharedMinTick();
+      const curMaxTick = getSharedMaxTick();
+      const uA = Math.max(runA.tickOffset || 0, Math.min(runA.maxTick, u));
+      const uB = Math.max(runB.tickOffset || 0, Math.min(runB.maxTick, u));
       const t0A = Math.min(runA.maxTick, Math.floor(uA));
       const t0B = Math.min(runB.maxTick, Math.floor(uB));
 
@@ -2683,24 +3346,27 @@ window.ElevatorAnalytics = (() => {
         syncDoneBadges(u);
       }
 
-      // Paired Time-Space diagrams on identical shared X axis [0 .. sharedMaxTick]
+      // Paired Time-Space diagrams on identical shared X axis [curMinTick .. curMaxTick]
       const tsMetaA = drawTimeSpace(tsACanvas, runA, u, {
         activeBank: -1,
         selectedCar: selectedRun === 0 ? selectedCar : -1,
-        maxTickAxis: sharedMaxTick,
+        minTickAxis: curMinTick,
+        maxTickAxis: curMaxTick,
       });
       if (tsMetaA) ui.tsPlotA = tsMetaA;
 
       const tsMetaB = drawTimeSpace(tsBCanvas, runB, u, {
         activeBank: -1,
         selectedCar: selectedRun === 1 ? selectedCar : -1,
-        maxTickAxis: sharedMaxTick,
+        minTickAxis: curMinTick,
+        maxTickAxis: curMaxTick,
       });
       if (tsMetaB) ui.tsPlotB = tsMetaB;
 
       // Overlaid Queue Depth Trend on shared X axis
       const trendMeta = drawComparisonQueueTrend(trendCanvas, runA, runB, u, {
-        maxTickAxis: sharedMaxTick,
+        minTickAxis: curMinTick,
+        maxTickAxis: curMaxTick,
       });
       if (trendMeta) ui.trendPlot = trendMeta;
 
@@ -2730,11 +3396,18 @@ window.ElevatorAnalytics = (() => {
       });
     }
 
+    function dispose() {
+      for (let i = 0; i < cleanups.length; i++) cleanups[i]();
+      cleanups.length = 0;
+      if (hoverTip) hoverTip.style.display = "none";
+    }
+
     return {
       update,
       resize,
       setHistMetric,
       getLatestSnapshots: () => ({ snapA: ui.snapA, snapB: ui.snapB, deltas: ui.deltas }),
+      dispose,
     };
   }
 
@@ -2756,6 +3429,8 @@ window.ElevatorAnalytics = (() => {
     getCarDestinationsAtTick,
     getFloorQueueDestinations,
     prepareRunData,
+    createLiveRunData,
+    appendLiveTick,
     computeSnapshot,
     computeKpiDeltas,
     prepCanvas,

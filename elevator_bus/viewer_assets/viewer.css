@@ -1404,6 +1404,90 @@ body {
   white-space: nowrap;
 }
 
+.cmp-run-select {
+  appearance: none;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 5px;
+  color: #f8fafc;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 18px 1px 6px;
+  max-width: 210px;
+  cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, #94a3b8 50%),
+    linear-gradient(135deg, #94a3b8 50%, transparent 50%);
+  background-position: calc(100% - 10px) 50%, calc(100% - 6px) 50%;
+  background-size: 4px 4px, 4px 4px;
+  background-repeat: no-repeat;
+}
+
+.cmp-run-select:hover,
+.cmp-run-select:focus {
+  border-color: rgba(56, 189, 248, 0.72);
+  outline: none;
+}
+
+.pill-run-b .cmp-run-select:hover,
+.pill-run-b .cmp-run-select:focus {
+  border-color: rgba(245, 158, 11, 0.78);
+}
+
+.btn-swap-runs {
+  padding: 2px 7px;
+  font-size: 12px;
+  line-height: 1.2;
+  border-color: rgba(148, 163, 184, 0.32);
+  background: rgba(30, 41, 59, 0.85);
+  color: #e2e8f0;
+}
+
+.btn-swap-runs:hover:not(:disabled) {
+  border-color: rgba(56, 189, 248, 0.72);
+  color: #ffffff;
+}
+
+.pill-fairness {
+  border-color: rgba(167, 139, 250, 0.42);
+  background: rgba(88, 28, 135, 0.22);
+  color: #ddd6fe;
+}
+
+.pill-rejected {
+  border-color: rgba(248, 113, 113, 0.58);
+  background: rgba(127, 29, 29, 0.34);
+  color: #fecaca;
+  cursor: help;
+}
+
+.pill-rejected .pill-label {
+  color: #fca5a5;
+}
+
+.pill-live {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(6, 78, 59, 0.38);
+  color: #a7f3d0;
+  font-weight: 600;
+}
+
+.live-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #34d399;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.85);
+  animation: live-pulse 1.5s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+@keyframes live-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+
 .run-done-badge {
   margin-left: 4px;
   padding: 1px 5px;
