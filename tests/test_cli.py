@@ -547,3 +547,110 @@ def test_example_csvs_run_out_of_the_box(tmp_path: Path) -> None:
     assert "Passengers served: 30 | Rejected rows: 0" in proc_rush.stdout
     assert (rush_out / "positions.csv").is_file()
     assert (rush_out / "summary.txt").is_file()
+
+
+def test_clean_room_stdlib_isolated_cli_and_viewer_smoke(tmp_path: Path) -> None:
+    """Verify zero third-party runtime imports using python -S (site-packages disabled)."""
+    import json
+    import os
+
+    repo_root = Path(__file__).resolve().parent.parent
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(repo_root),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+    def run_isolated(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-S", *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Single-run CSV (examples/sample.csv)
+    csv_out = tmp_path / "csv_out"
+    csv_log = csv_out / "event_log.json"
+    csv_html = csv_out / "viewer.html"
+    r1 = run_isolated(
+        "-m",
+        "elevator_bus",
+        str(repo_root / "examples" / "sample.csv"),
+        "--floors",
+        "60",
+        "--output-dir",
+        str(csv_out),
+        "--event-log-out",
+        str(csv_log),
+        "--viewer-out",
+        str(csv_html),
+    )
+    assert r1.returncode == 0, r1.stderr
+    assert "Passengers served: 3 | Rejected rows: 0" in r1.stdout
+    pos_lines = (csv_out / "positions.csv").read_text(encoding="utf-8").splitlines()
+    log_data = json.loads(csv_log.read_text(encoding="utf-8"))
+    assert len(pos_lines) == len(log_data["ticks"]) > 0
+    assert (csv_out / "summary.txt").is_file()
+    assert csv_html.is_file() and csv_html.stat().st_size > 10_000
+
+    # 2. Single-run --workload
+    wk_out = tmp_path / "wk_out"
+    r2 = run_isolated(
+        "-m",
+        "elevator_bus",
+        "--workload",
+        "up_peak",
+        "--seed",
+        "7",
+        "--num-requests",
+        "20",
+        "--duration",
+        "60",
+        "--output-dir",
+        str(wk_out),
+    )
+    assert r2.returncode == 0, r2.stderr
+    assert "Passengers served: 20 | Rejected rows: 0" in r2.stdout
+
+    # 3. compare --viewer-out
+    cmp_out = tmp_path / "cmp_out"
+    cmp_html = cmp_out / "compare.html"
+    r3 = run_isolated(
+        "-m",
+        "elevator_bus",
+        "compare",
+        "--workload",
+        "up_peak",
+        "--seed",
+        "7",
+        "--num-requests",
+        "20",
+        "--duration",
+        "60",
+        "--output-dir",
+        str(cmp_out),
+        "--viewer-out",
+        str(cmp_html),
+    )
+    assert r3.returncode == 0, r3.stderr
+    assert (cmp_out / "comparison.txt").is_file()
+    assert cmp_html.is_file() and cmp_html.stat().st_size > 10_000
+
+    # 4. viewer CLI
+    viewer_out = tmp_path / "viewer_cli.html"
+    r4 = run_isolated("-m", "elevator_bus.viewer", str(csv_log), "-o", str(viewer_out))
+    assert r4.returncode == 0, r4.stderr
+    assert viewer_out.is_file() and viewer_out.stat().st_size > 10_000
+
+    # 5. studio CLI + server import/render under -S
+    r5 = run_isolated(
+        "-c",
+        (
+            "from elevator_bus.studio import build_meta_payload, render_studio_html; "
+            "assert len(build_meta_payload()['presets']) == 5; "
+            "assert 'studio-drawer' in render_studio_html()"
+        ),
+    )
+    assert r5.returncode == 0, r5.stderr

@@ -96,7 +96,7 @@ Extender
 - **Event log.** Produced by the engine. Holds the run configuration and the ordered events and per-tick states.
 - **Outputs.** Positions file, summary statistics and viewer are each pure functions of an event log.
 - **Workload generators & express band helper.** Seeded generators for up-peak, down-peak, inter-floor (with hub/cafeteria weights) and tall-building scenarios, plus `compute_balanced_bands` to calculate RTT-balanced express bands.
-- **Command line.** One command runs a single simulation; one runs the dispatcher/policy comparison.
+- **Command line.** `python -m elevator_bus` runs a single simulation (`requests.csv` or `--workload`); `python -m elevator_bus compare` runs dispatcher, idle-policy, fairness-weight, and express-banking sweeps (optionally emitting a multi-run comparison viewer via `--viewer-out`); `python -m elevator_bus.viewer` renders an offline HTML viewer from one or two `EventLog` JSON files; and `python -m elevator_bus studio` starts the zero-dependency local Launchpad web UI (`127.0.0.1`).
 
 The only strategy interfaces are dispatcher and idle policy.
 
@@ -198,8 +198,8 @@ Ties break towards the lowest-numbered elevator. Nothing in the engine or the di
 
 ### Comparison run
 
-- Runs one workload under every dispatcher (and optionally sweeps idle policies or fairness weights) with the same configuration.
-- Outputs a formatted comparison table of summary statistics (highlighting mean total time alongside p95 and max wait for fairness vs. efficiency), plus an event log per run for the viewer.
+- Runs one workload under every dispatcher (and optionally sweeps idle policies, fairness weights, or express banking modes) with the same configuration.
+- Outputs a formatted comparison table of summary statistics (highlighting mean total time alongside p95 and max wait for fairness vs. efficiency), an event log JSON per run, and optionally a self-contained multi-run comparison HTML viewer (`--viewer-out`) with an interactive Run A / Run B selector.
 
 ### Viewer
 
@@ -209,14 +209,15 @@ Ties break towards the lowest-numbered elevator. Nothing in the engine or the di
 - Floors and passengers are drawn with instancing so large buildings (up to 100 floors) and heavy workloads stay smooth.
 - Elevator motion is interpolated between ticks, with door-phase state reflected visually.
 - Elevators are coloured by load. Passengers are coloured by their assigned elevator and shift towards red the longer they wait.
-- Controls: play, pause, speed and a time scrubber.
+- Controls: play, pause, speed, a time scrubber, and three view modes (**3D View**, **Split**, and **2D Dashboard**).
 - Analytical overlay kept prominent alongside the 3D shafts: current tick, KPI summary/deltas, live wait-time histogram, and a time–space diagram (floor against time, one line per elevator) that draws as the replay runs.
-- Comparison mode shows two event logs as two buildings on one shared timeline.
+- Comparison mode shows two event logs as two buildings on one shared timeline, with multi-run payloads providing an interactive Run A / Run B algorithm selector and Swap A ↔ B toggle.
+- An optional local **Studio / Launchpad** server (`python -m elevator_bus studio`, stdlib `http.server` bound to `127.0.0.1`) wraps the same viewer runtime with curated interview presets, custom CSV upload/paste, interactive Fairness Pareto sweeps, endless live-tick streaming (`SimulationSession` + `LiveFeedGenerator`), and 1-click offline HTML export.
 - Express elevators visually indicate which floors they skip.
 
 ### Technology
 
-- Python standard library only for the engine and required outputs. `pytest` for tests.
+- Python standard library only for the runtime (engine, CLI, required outputs, offline HTML viewer generator, and local Studio server). `pytest` for tests.
 - The Three.js library is vendored into the repository, not loaded from a CDN.
 
 ### README

@@ -16,9 +16,9 @@
 
 .studio-drawer {
   position: fixed;
-  top: 50px;
+  top: var(--studio-drawer-top, 50px);
   left: 10px;
-  bottom: 58px;
+  bottom: var(--studio-drawer-bottom, 58px);
   width: 348px;
   max-width: calc(100vw - 20px);
   display: flex;
