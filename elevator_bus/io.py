@@ -9,7 +9,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from elevator_bus.models import DoorState, EventLog, EventType, RejectedRow
+from elevator_bus.models import (
+    DoorState,
+    EventLog,
+    EventType,
+    RejectedRow,
+    _CsvHeaderDiagnostic,
+)
+
+REQUIRED_CSV_HEADERS: tuple[str, ...] = ("time", "id", "source", "dest")
 
 
 def load_requests_csv(path: str | Path) -> list[dict[str, Any]]:
@@ -19,6 +27,7 @@ def load_requests_csv(path: str | Path) -> list[dict[str, Any]]:
         reader = csv.DictReader(f)
         if reader.fieldnames is None:
             return rows
+        headers = [h.strip() for h in reader.fieldnames if h is not None]
         for raw in reader:
             cleaned = {
                 (k.strip() if k is not None else ""): (v.strip() if isinstance(v, str) else v)
@@ -27,6 +36,17 @@ def load_requests_csv(path: str | Path) -> list[dict[str, Any]]:
             if all(v in (None, "") for v in cleaned.values()):
                 continue
             rows.append(cleaned)
+
+    if not any(headers) and not rows:
+        return rows
+
+    missing = [col for col in REQUIRED_CSV_HEADERS if col not in headers]
+    if missing:
+        reason = (
+            f"CSV missing required header(s): {', '.join(missing)} "
+            f"(required: {', '.join(REQUIRED_CSV_HEADERS)}; found: {', '.join(headers)})"
+        )
+        return [_CsvHeaderDiagnostic(headers=headers, reason=reason), *rows]
     return rows
 
 
@@ -222,7 +242,12 @@ def format_summary(stats: SummaryStats) -> str:
     if stats.rejected:
         lines.append("Rejected rows:")
         for row in stats.rejected:
-            prefix = f"row {row.row_index}" if row.row_index is not None else "row"
+            if row.row_index is not None:
+                prefix = f"row {row.row_index}"
+            elif row.reason.startswith("CSV missing required header"):
+                prefix = "header"
+            else:
+                prefix = "row"
             lines.append(f"  [{prefix}] {row.reason}: {row.raw}")
     return "\n".join(lines) + "\n"
 

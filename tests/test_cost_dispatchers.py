@@ -35,12 +35,19 @@ from elevator_bus import (
     generate_tall_building_stress,
     generate_up_peak,
     list_dispatchers,
+    register_dispatcher,
     rollout_car,
+    run_comparison,
     run_simulation,
     simulate,
+    unregister_dispatcher,
 )
 from elevator_bus.cli import build_parser, main as cli_main
-from elevator_bus.cost_dispatchers import _SimPassenger, _next_stop_floor
+from elevator_bus.cost_dispatchers import (
+    _SimPassenger,
+    _next_stop_floor,
+    tune_fair_cost_dispatcher,
+)
 from tests.test_engine import assert_log_invariants
 
 
@@ -806,3 +813,66 @@ def test_fair_cost_extreme_weight_uses_overflow_safe_comparison() -> None:
     )
     assert FairCostDispatcher(1.5e308, 2.0).assign(tie_req, tie_snap) == 0
     assert FairCostDispatcher(1.5e308, 3.0).assign(tie_req, tie_snap) == 0
+
+
+def test_fair_cost_exponent_1_crossover_uses_unit_scale_not_num_floors() -> None:
+    # Construct an opposite-sign trade-off between marginal_total and wait sum:
+    # Car 0 is moving UP from floor 1 with 3 onboard passengers going to floor 10.
+    # Serving p_new (2->4) gives p_new wait=3, total=8, and delays 3 onboard pax by 6t each
+    # -> marginal_total = 26, wait_counts = {3: 1}.
+    # Car 1 is IDLE at floor 9: travels 9->2 (7t) + open(1) + board(1) -> wait=9,
+    # closes(1) + 2->4(2) + open(1) + alight(1) -> marginal_total = 14, wait_counts = {9: 1}.
+    # diff_total = 26 - 14 = +12 (favors Car 1); delta_wait(exp=1) = 3 - 9 = -6 (favors Car 0).
+    # At alpha=1.0, scale=1 => exact crossover at fairness_weight = 12 / 6 = 2.0.
+    # (Using scale=num_floors=10 would shift the crossover to 20.0 and pick Car 1 at weight=3.0.)
+    # At alpha=2.0, scale=num_floors=10 => delta_pow = 9 - 81 = -72,
+    # exact crossover at fairness_weight = (12 * 10) / 72 = 5/3 (~1.667).
+    # (Using scale=1 would shift the crossover to 1/6 and pick Car 0 at weight=1.0.)
+    timing = TimingConfig(door_open_ticks=1, transfer_ticks_per_passenger=1, door_close_ticks=1)
+    onboard = tuple(
+        PassengerSnapshot(f"o{i}", request_tick=0, source=1, dest=10, board_tick=0)
+        for i in range(3)
+    )
+    req = Request(time=0, id="p_new", source=2, dest=4)
+    snap = SystemSnapshot(
+        tick=0,
+        num_floors=10,
+        timing=timing,
+        elevators=(
+            _car(0, floor=1, direction=Direction.UP, door_state=DoorState.MOVING, onboard=onboard),
+            _car(1, floor=9),
+        ),
+        revealed_requests=(req,),
+    )
+
+    # alpha=1.0 crossover around 2.0 (proves scale == 1, not num_floors == 10)
+    assert FairCostDispatcher(fairness_weight=1.5, fairness_exponent=1.0).assign(req, snap) == 1
+    assert FairCostDispatcher(fairness_weight=2.0, fairness_exponent=1.0).assign(req, snap) == 0
+    assert FairCostDispatcher(fairness_weight=3.0, fairness_exponent=1.0).assign(req, snap) == 0
+
+    # alpha=2.0 crossover around 5/3 (proves scale == num_floors == 10, not 1)
+    assert FairCostDispatcher(fairness_weight=1.0, fairness_exponent=2.0).assign(req, snap) == 1
+    assert FairCostDispatcher(fairness_weight=2.0, fairness_exponent=2.0).assign(req, snap) == 0
+
+
+def test_tune_fair_cost_dispatcher_preserves_registered_custom_exponent() -> None:
+    register_dispatcher(
+        "fair_cost",
+        lambda: FairCostDispatcher(fairness_exponent=3.0),
+        replace=True,
+    )
+    try:
+        tuned = tune_fair_cost_dispatcher("fair_cost", fairness_weight=0.5)
+        assert tuned.fairness_weight == 0.5
+        assert tuned.fairness_exponent == 3.0
+
+        res = run_comparison(
+            [Request(0, "p1", 1, 5)],
+            config=SimulationConfig(num_floors=6, num_elevators=2),
+            dispatchers=("fair_cost",),
+            fairness_weights=[0.5],
+        )
+        assert res.runs[0].fairness_weight == 0.5
+        assert res.runs[0].fairness_exponent == 3.0
+    finally:
+        register_dispatcher("fair_cost", FairCostDispatcher, replace=True)

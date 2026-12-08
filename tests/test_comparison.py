@@ -1281,6 +1281,17 @@ def test_comparison_output_collision_and_input_destruction_guards(
         write_comparison_outputs(result, out_dir, summary_path=out_dir / "ROUND_ROBIN.JSON")
     assert not out_dir.exists()
 
+    # Hardlink inode collision across different directories and filenames is also rejected.
+    hl_dir = tmp_path / "hardlink_out"
+    hl_dir.mkdir()
+    existing_log = hl_dir / "round_robin.json"
+    existing_log.write_text("sentinel_log", encoding="utf-8")
+    hardlink_summary = tmp_path / "hardlinked_summary.txt"
+    hardlink_summary.hardlink_to(existing_log)
+    with pytest.raises(ValueError, match="collides with event log"):
+        write_comparison_outputs(result, hl_dir, summary_path=hardlink_summary)
+    assert existing_log.read_text(encoding="utf-8") == "sentinel_log"
+
     # summary_path matching output_dir itself is rejected cleanly.
     with pytest.raises(ValueError, match="cannot match output_dir"):
         write_comparison_outputs(result, out_dir, summary_path=out_dir)
@@ -1388,4 +1399,35 @@ def test_comparison_output_collision_and_input_destruction_guards(
     assert exc_info.value.code == 2
     err = capsys.readouterr().err
     assert "collides" in err and "Traceback" not in err
+    assert not single_guard.exists()
+
+    # Case-insensitive same-parent collision in cli._paths_alias (non-existent paths).
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(
+            [
+                str(csv_path),
+                "--positions-out",
+                str(single_guard / "same.out"),
+                "--summary-out",
+                str(single_guard / "SAME.OUT"),
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "collides" in err and "Traceback" not in err
+    assert not single_guard.exists()
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(
+            [
+                str(csv_path),
+                "--output-dir",
+                str(single_guard),
+                "--summary-out",
+                str(csv_path.parent / "REQUESTS.CSV"),
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "would overwrite input file" in err and "Traceback" not in err
     assert not single_guard.exists()
