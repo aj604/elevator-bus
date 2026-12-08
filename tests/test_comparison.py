@@ -1281,6 +1281,17 @@ def test_comparison_output_collision_and_input_destruction_guards(
         write_comparison_outputs(result, out_dir, summary_path=out_dir / "ROUND_ROBIN.JSON")
     assert not out_dir.exists()
 
+    # Hardlink inode collision across different directories and filenames is also rejected.
+    hl_dir = tmp_path / "hardlink_out"
+    hl_dir.mkdir()
+    existing_log = hl_dir / "round_robin.json"
+    existing_log.write_text("sentinel_log", encoding="utf-8")
+    hardlink_summary = tmp_path / "hardlinked_summary.txt"
+    hardlink_summary.hardlink_to(existing_log)
+    with pytest.raises(ValueError, match="collides with event log"):
+        write_comparison_outputs(result, hl_dir, summary_path=hardlink_summary)
+    assert existing_log.read_text(encoding="utf-8") == "sentinel_log"
+
     # summary_path matching output_dir itself is rejected cleanly.
     with pytest.raises(ValueError, match="cannot match output_dir"):
         write_comparison_outputs(result, out_dir, summary_path=out_dir)
@@ -1389,3 +1400,138 @@ def test_comparison_output_collision_and_input_destruction_guards(
     err = capsys.readouterr().err
     assert "collides" in err and "Traceback" not in err
     assert not single_guard.exists()
+
+    # Case-insensitive same-parent collision in cli._paths_alias (non-existent paths).
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(
+            [
+                str(csv_path),
+                "--positions-out",
+                str(single_guard / "same.out"),
+                "--summary-out",
+                str(single_guard / "SAME.OUT"),
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "collides" in err and "Traceback" not in err
+    assert not single_guard.exists()
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(
+            [
+                str(csv_path),
+                "--output-dir",
+                str(single_guard),
+                "--summary-out",
+                str(csv_path.parent / "REQUESTS.CSV"),
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "would overwrite input file" in err and "Traceback" not in err
+    assert not single_guard.exists()
+
+
+def test_ancestor_output_path_conflicts_rejected_before_writing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Reject file/ancestor path conflicts in compare, single CLI, and _plan_comparison_outputs before creating any file."""
+    csv_path = tmp_path / "requests.csv"
+    csv_path.write_text("time,id,source,dest\n0,p1,1,6\n", encoding="utf-8")
+
+    # 1. Compare CLI: viewer-out nested under a planned event-log JSON file path.
+    cmp_out = tmp_path / "cmp_ancestor_out"
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(
+            [
+                "compare",
+                str(csv_path),
+                "--floors",
+                "10",
+                "--dispatchers",
+                "round_robin,nearest_car",
+                "--output-dir",
+                str(cmp_out),
+                "--viewer-out",
+                str(cmp_out / "round_robin.json" / "viewer.html"),
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "ancestor" in err and "Traceback" not in err
+    assert not cmp_out.exists()
+
+    # 2. Compare CLI: viewer-out is an ancestor of output-dir itself.
+    cmp_nested_parent = tmp_path / "cmp_nested_parent"
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(
+            [
+                "compare",
+                str(csv_path),
+                "--floors",
+                "10",
+                "--dispatchers",
+                "round_robin,nearest_car",
+                "--output-dir",
+                str(cmp_nested_parent / "sub"),
+                "--viewer-out",
+                str(cmp_nested_parent),
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "ancestor" in err and "Traceback" not in err
+    assert not cmp_nested_parent.exists()
+
+    # 3. Single CLI: output path is an ancestor of another output path, or descendant of input CSV.
+    single_out = tmp_path / "single_ancestor_out"
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(
+            [
+                str(csv_path),
+                "--positions-out",
+                str(single_out / "pos"),
+                "--summary-out",
+                str(single_out / "pos" / "summary.txt"),
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "ancestor" in err and "Traceback" not in err
+    assert not single_out.exists()
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(
+            [
+                str(csv_path),
+                "--output-dir",
+                str(single_out),
+                "--viewer-out",
+                str(csv_path / "viewer.html"),
+            ]
+        )
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "conflicts with input file" in err and "Traceback" not in err
+    assert not single_out.exists()
+
+    # 4. Programmatic write_comparison_outputs rejects summary_path nested under an event log or ancestor of output_dir.
+    res = run_comparison(
+        [(0, "p1", 1, 6)],
+        config=SimulationConfig(num_floors=10, num_elevators=2),
+        dispatchers=["round_robin", "nearest_car"],
+    )
+    prog_out = tmp_path / "prog_ancestor_out"
+    with pytest.raises(ValueError, match="collides with event log"):
+        write_comparison_outputs(
+            res,
+            prog_out,
+            summary_path=prog_out / "round_robin.json" / "comparison.txt",
+        )
+    assert not prog_out.exists()
+
+    prog_nested = tmp_path / "prog_nested_out"
+    with pytest.raises(ValueError, match="ancestor of output_dir"):
+        write_comparison_outputs(res, prog_nested / "sub", summary_path=prog_nested)
+    assert not prog_nested.exists()

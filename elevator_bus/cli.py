@@ -7,6 +7,7 @@ import csv
 import json
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from elevator_bus import (
     SimulationConfig,
     StayIdlePolicy,
     TimingConfig,
+    build_banking_served_floors,
     compute_summary,
     format_comparison_table,
     format_summary,
@@ -30,6 +32,7 @@ from elevator_bus import (
     run_comparison,
     simulate,
     write_comparison_outputs,
+    write_multi_comparison_viewer_html,
     write_positions_csv,
     write_summary,
     write_viewer_html,
@@ -71,6 +74,31 @@ def _parse_str_list(raw: str) -> list[str]:
     if not parts:
         raise argparse.ArgumentTypeError("expected a comma-separated list of names")
     return parts
+
+
+def _parse_compare_pair(raw: str) -> tuple[str, str]:
+    """Split 'labelA,labelB' on top-level commas (preserving commas inside parentheses)."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in raw:
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf).strip())
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise argparse.ArgumentTypeError(
+            f"expected 'labelA,labelB' for --compare-pair, got {raw!r}"
+        )
+    return parts[0], parts[1]
 
 
 def _parse_served_floors(raw: str) -> list[frozenset[int]]:
@@ -246,18 +274,68 @@ def _build_config_from_args(
         parser.error(str(exc))
 
 
+def _add_workload_source_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "requests_csv",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="Path to requests CSV (time,id,source,dest); mutually exclusive with --workload",
+    )
+    parser.add_argument(
+        "--workload",
+        choices=list_workload_regimes(),
+        default=None,
+        help="Seeded workload generator preset (mutually exclusive with requests_csv)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Deterministic RNG seed for --workload (default: 0)",
+    )
+    parser.add_argument(
+        "--num-requests",
+        type=int,
+        default=None,
+        help="Number of generated requests for --workload (default: preset default)",
+    )
+    parser.add_argument(
+        "--duration",
+        type=int,
+        default=None,
+        help="Arrival horizon in ticks for --workload (default: preset default)",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
-    defaults = SimulationConfig()
     parser = argparse.ArgumentParser(
         prog="python -m elevator_bus",
-        description="Run a discrete-time destination-dispatch elevator simulation on a requests CSV.",
+        description=(
+            "Run a discrete-time destination-dispatch elevator simulation on a "
+            "requests CSV or seeded workload preset."
+        ),
         epilog=(
             "Comparison mode: run 'python -m elevator_bus compare --help' to compare "
-            "dispatchers, idle policies, fairness weights, or express banking layouts."
+            "dispatchers, idle policies, fairness weights, or express banking layouts. "
+            "Interactive Studio: run 'python -m elevator_bus studio --help' to launch "
+            "the local web Launchpad."
         ),
     )
-    parser.add_argument("requests_csv", type=Path, help="Path to requests CSV (time,id,source,dest)")
-    _add_building_config_args(parser, default_floors=defaults.num_floors)
+    _add_workload_source_args(parser)
+    _add_building_config_args(parser, default_floors=None)
+    parser.add_argument(
+        "--banking-mode",
+        choices=BANKING_MODES,
+        default=None,
+        help=f"Express vertical banking layout ({', '.join(BANKING_MODES)})",
+    )
+    parser.add_argument(
+        "--num-banks",
+        type=int,
+        default=None,
+        help="Number of vertical banks for --banking-mode (default: derived from elevators/floors)",
+    )
     parser.add_argument(
         "--dispatcher",
         choices=list_dispatchers(),
@@ -329,37 +407,7 @@ def build_compare_parser() -> argparse.ArgumentParser:
             "or express banking sweeps) on a requests CSV or seeded workload preset."
         ),
     )
-    parser.add_argument(
-        "requests_csv",
-        nargs="?",
-        type=Path,
-        default=None,
-        help="Path to requests CSV (time,id,source,dest); mutually exclusive with --workload",
-    )
-    parser.add_argument(
-        "--workload",
-        choices=list_workload_regimes(),
-        default=None,
-        help="Seeded workload generator preset (mutually exclusive with requests_csv)",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=None,
-        help="Deterministic RNG seed for --workload (default: 0)",
-    )
-    parser.add_argument(
-        "--num-requests",
-        type=int,
-        default=None,
-        help="Number of generated requests for --workload (default: preset default)",
-    )
-    parser.add_argument(
-        "--duration",
-        type=int,
-        default=None,
-        help="Arrival horizon in ticks for --workload (default: preset default)",
-    )
+    _add_workload_source_args(parser)
     _add_building_config_args(parser, default_floors=None)
     parser.add_argument(
         "--dispatchers",
@@ -427,6 +475,21 @@ def build_compare_parser() -> argparse.ArgumentParser:
         default=None,
         help="Explicit output path for the comparison summary table (overrides --output-dir)",
     )
+    parser.add_argument(
+        "--viewer-out",
+        type=Path,
+        default=None,
+        help="Optional output path for a self-contained side-by-side comparison 3D viewer HTML",
+    )
+    parser.add_argument(
+        "--compare-pair",
+        type=_parse_compare_pair,
+        default=None,
+        help=(
+            "Optional 'labelA,labelB' pair of run labels for --viewer-out "
+            "(default: first and last comparison runs)"
+        ),
+    )
     return parser
 
 
@@ -434,7 +497,26 @@ def _paths_alias(a: Path, b: Path) -> bool:
     """Return True if `a` and `b` refer to the same filesystem path."""
     ra = a.resolve()
     rb = b.resolve()
-    return ra == rb or (ra.exists() and rb.exists() and ra.samefile(rb))
+    return (
+        ra == rb
+        or tuple(p.lower() for p in ra.parts) == tuple(p.lower() for p in rb.parts)
+        or (ra.exists() and rb.exists() and ra.samefile(rb))
+    )
+
+
+def _path_is_strict_ancestor(ancestor: Path, descendant: Path) -> bool:
+    """Return True if `ancestor` is a parent directory of `descendant`."""
+    ra = ancestor.resolve()
+    rb = descendant.resolve()
+    pa = tuple(p.lower() for p in ra.parts)
+    pb = tuple(p.lower() for p in rb.parts)
+    if len(pa) < len(pb) and pb[: len(pa)] == pa:
+        return True
+    if ra.exists():
+        for parent in rb.parents:
+            if parent.exists() and ra.samefile(parent):
+                return True
+    return False
 
 
 def _validate_cli_output_paths(
@@ -443,23 +525,105 @@ def _validate_cli_output_paths(
     input_path: Path | None,
     parser: argparse.ArgumentParser,
 ) -> None:
-    """Reject output paths that alias the input CSV or collide with each other."""
+    """Reject output paths that alias/conflict with the input CSV or each other."""
     for idx, (desc, out_path) in enumerate(outputs):
-        if input_path is not None and _paths_alias(out_path, input_path):
-            parser.error(
-                f"{desc} path ({out_path}) would overwrite input file ({input_path})"
-            )
+        if input_path is not None:
+            if _paths_alias(out_path, input_path):
+                parser.error(
+                    f"{desc} path ({out_path}) would overwrite input file ({input_path})"
+                )
+            if _path_is_strict_ancestor(input_path, out_path) or _path_is_strict_ancestor(
+                out_path, input_path
+            ):
+                parser.error(
+                    f"{desc} path ({out_path}) conflicts with input file path ({input_path})"
+                )
         for other_desc, other_path in outputs[:idx]:
             if _paths_alias(out_path, other_path):
                 parser.error(
                     f"{desc} path ({out_path}) collides with {other_desc} path ({other_path})"
                 )
+            if _path_is_strict_ancestor(out_path, other_path) or _path_is_strict_ancestor(
+                other_path, out_path
+            ):
+                parser.error(
+                    f"{desc} path ({out_path}) conflicts with {other_desc} path "
+                    f"({other_path}): one path is an ancestor of the other"
+                )
+
+
+def _validate_source_and_resolve_floors(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+) -> int:
+    if args.requests_csv is None and args.workload is None:
+        parser.error("provide either a requests_csv path or --workload <regime>")
+    if args.requests_csv is not None and args.workload is not None:
+        parser.error("cannot pass both requests_csv and --workload")
+    if args.workload is None and (
+        args.seed is not None or args.num_requests is not None or args.duration is not None
+    ):
+        parser.error("--seed, --num-requests, and --duration require --workload")
+    default_floors = (
+        _WORKLOAD_DEFAULT_FLOORS.get(args.workload, SimulationConfig().num_floors)
+        if args.workload is not None
+        else SimulationConfig().num_floors
+    )
+    return default_floors if args.floors is None else args.floors
+
+
+def _load_cli_requests(
+    args: argparse.Namespace,
+    config: SimulationConfig,
+    parser: argparse.ArgumentParser,
+) -> list[Any]:
+    if args.requests_csv is not None:
+        try:
+            return load_requests_csv(args.requests_csv)
+        except OSError as exc:
+            parser.error(f"cannot read {args.requests_csv}: {exc.strerror}")
+        except (UnicodeDecodeError, csv.Error) as exc:
+            parser.error(f"cannot read {args.requests_csv}: {exc}")
+
+    workload_kwargs: dict[str, Any] = {
+        "num_floors": config.num_floors,
+        "seed": 0 if args.seed is None else args.seed,
+    }
+    if args.num_requests is not None:
+        workload_kwargs["num_requests"] = args.num_requests
+    if args.duration is not None:
+        workload_kwargs["duration"] = args.duration
+    if config.served_floors is not None:
+        workload_kwargs["served_floors"] = config.served_floors
+    try:
+        return generate_workload(args.workload, **workload_kwargs)
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 def _run_single_cli(argv: Sequence[str]) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    config = _build_config_from_args(args, num_floors=args.floors, parser=parser)
+    num_floors = _validate_source_and_resolve_floors(args, parser)
+    if args.banking_mode is None and args.num_banks is not None:
+        parser.error("--num-banks requires --banking-mode")
+    if args.served_floors is not None and args.banking_mode is not None:
+        parser.error("cannot combine --served-floors with --banking-mode")
+
+    config = _build_config_from_args(args, num_floors=num_floors, parser=parser)
+    if args.banking_mode is not None:
+        try:
+            banking_served = build_banking_served_floors(
+                args.banking_mode,
+                num_floors=config.num_floors,
+                num_elevators=config.num_elevators,
+                num_banks=args.num_banks,
+                capacity=config.capacity,
+                timing=config.timing,
+            )
+            config = replace(config, served_floors=banking_served)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     dispatcher: Dispatcher | str | None = args.dispatcher
     if args.fairness_weight is not None or args.fairness_exponent is not None:
@@ -488,12 +652,7 @@ def _run_single_cli(argv: Sequence[str]) -> int:
         single_outputs.append(("viewer output", args.viewer_out))
     _validate_cli_output_paths(single_outputs, input_path=args.requests_csv, parser=parser)
 
-    try:
-        rows = load_requests_csv(args.requests_csv)
-    except OSError as exc:
-        parser.error(f"cannot read {args.requests_csv}: {exc.strerror}")
-    except UnicodeDecodeError as exc:
-        parser.error(f"cannot read {args.requests_csv}: {exc}")
+    rows = _load_cli_requests(args, config, parser)
 
     log = simulate(
         rows,
@@ -517,24 +676,12 @@ def _run_single_cli(argv: Sequence[str]) -> int:
 def _run_compare_cli(argv: Sequence[str]) -> int:
     parser = build_compare_parser()
     args = parser.parse_args(argv)
-
-    if args.requests_csv is None and args.workload is None:
-        parser.error("provide either a requests_csv path or --workload <regime>")
-    if args.requests_csv is not None and args.workload is not None:
-        parser.error("cannot pass both requests_csv and --workload")
-    if args.workload is None and (
-        args.seed is not None or args.num_requests is not None or args.duration is not None
-    ):
-        parser.error("--seed, --num-requests, and --duration require --workload")
+    num_floors = _validate_source_and_resolve_floors(args, parser)
     if args.served_floors is not None and args.banking_modes is not None:
         parser.error("cannot combine --served-floors with --banking-modes")
+    if args.compare_pair is not None and args.viewer_out is None:
+        parser.error("--compare-pair requires --viewer-out")
 
-    default_floors = (
-        _WORKLOAD_DEFAULT_FLOORS.get(args.workload, SimulationConfig().num_floors)
-        if args.workload is not None
-        else SimulationConfig().num_floors
-    )
-    num_floors = default_floors if args.floors is None else args.floors
     config = _build_config_from_args(args, num_floors=num_floors, parser=parser)
 
     idle_policies: Sequence[str] | None = args.idle_policies
@@ -545,28 +692,7 @@ def _run_compare_cli(argv: Sequence[str]) -> int:
     if banking_modes == ["all"]:
         banking_modes = BANKING_MODES
 
-    if args.requests_csv is not None:
-        try:
-            requests: list[Any] = load_requests_csv(args.requests_csv)
-        except OSError as exc:
-            parser.error(f"cannot read {args.requests_csv}: {exc.strerror}")
-        except (UnicodeDecodeError, csv.Error) as exc:
-            parser.error(f"cannot read {args.requests_csv}: {exc}")
-    else:
-        workload_kwargs: dict[str, Any] = {
-            "num_floors": config.num_floors,
-            "seed": 0 if args.seed is None else args.seed,
-        }
-        if args.num_requests is not None:
-            workload_kwargs["num_requests"] = args.num_requests
-        if args.duration is not None:
-            workload_kwargs["duration"] = args.duration
-        if config.served_floors is not None:
-            workload_kwargs["served_floors"] = config.served_floors
-        try:
-            requests = generate_workload(args.workload, **workload_kwargs)
-        except ValueError as exc:
-            parser.error(str(exc))
+    requests = _load_cli_requests(args, config, parser)
 
     try:
         result = run_comparison(
@@ -599,6 +725,34 @@ def _run_compare_cli(argv: Sequence[str]) -> int:
             for label, path in planned.event_log_paths.items()
         ),
     ]
+    viewer_pair: tuple[Any, Any] | None = None
+    if args.viewer_out is not None:
+        if len(result.runs) < 2:
+            parser.error("--viewer-out requires at least 2 comparison runs")
+        if args.compare_pair is None:
+            viewer_pair = (result.runs[0], result.runs[-1])
+        else:
+            label_a, label_b = args.compare_pair
+            runs_by_label = {run.label: run for run in result.runs}
+            for lbl in (label_a, label_b):
+                if lbl not in runs_by_label:
+                    available = ", ".join(runs_by_label)
+                    parser.error(
+                        f"unknown --compare-pair label {lbl!r}; available: {available}"
+                    )
+            if label_a == label_b:
+                parser.error("--compare-pair labels must be distinct")
+            viewer_pair = (runs_by_label[label_a], runs_by_label[label_b])
+        if _paths_alias(args.viewer_out, args.output_dir):
+            parser.error(
+                f"viewer output path ({args.viewer_out}) cannot match output directory ({args.output_dir})"
+            )
+        if _path_is_strict_ancestor(args.viewer_out, args.output_dir):
+            parser.error(
+                f"viewer output path ({args.viewer_out}) cannot be an ancestor of output directory ({args.output_dir})"
+            )
+        compare_outputs.append(("viewer output", args.viewer_out))
+
     _validate_cli_output_paths(
         compare_outputs,
         input_path=args.requests_csv,
@@ -609,12 +763,32 @@ def _run_compare_cli(argv: Sequence[str]) -> int:
         write_comparison_outputs(result, args.output_dir, summary_path=args.summary_out)
     except OSError as exc:
         parser.error(f"cannot write comparison outputs to {args.output_dir}: {exc}")
+
+    if args.viewer_out is not None and viewer_pair is not None:
+        run_a, run_b = viewer_pair
+        try:
+            write_multi_comparison_viewer_html(
+                result,
+                args.viewer_out,
+                default_pair=(run_a.label, run_b.label),
+            )
+        except OSError as exc:
+            parser.error(f"cannot write comparison viewer to {args.viewer_out}: {exc}")
+
     print(format_comparison_table(result), end="")
     return 0
+
+
+def _run_studio_cli(argv: Sequence[str]) -> int:
+    from elevator_bus.studio import main as studio_main
+
+    return studio_main(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
     if args_list and args_list[0] == "compare":
         return _run_compare_cli(args_list[1:])
+    if args_list and args_list[0] == "studio":
+        return _run_studio_cli(args_list[1:])
     return _run_single_cli(args_list)

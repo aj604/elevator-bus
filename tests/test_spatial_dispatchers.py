@@ -1045,6 +1045,20 @@ def test_compute_balanced_bands_normalizes_extreme_weights_and_guards_backtrack(
     with pytest.raises(RuntimeError, match="Failed to reconstruct valid band partition"):
         _reconstruct_band_bounds(corrupt_first, num_floors=4, num_banks=2)
 
+    # k > 1 guard rejects prev == cur (self-loop / empty band) and prev > cur (inverted band).
+    corrupt_eq = [[(inf, -1)] * 5 for _ in range(3)]
+    corrupt_eq[2][4] = (1.0, 4)  # prev == cur (4 >= 4), while prev >= k (4 >= 2)
+    corrupt_eq[1][4] = (1.0, 1)  # valid k=1 entry so only prev >= cur can catch this
+    with pytest.raises(RuntimeError, match="Failed to reconstruct valid band partition"):
+        _reconstruct_band_bounds(corrupt_eq, num_floors=4, num_banks=2)
+
+    corrupt_gt = [[(inf, -1)] * 6 for _ in range(4)]
+    corrupt_gt[3][5] = (1.0, 4)
+    corrupt_gt[2][4] = (1.0, 5)  # prev > cur (5 > 4), while prev >= k (5 >= 2)
+    corrupt_gt[1][5] = (1.0, 1)
+    with pytest.raises(RuntimeError, match="Failed to reconstruct valid band partition"):
+        _reconstruct_band_bounds(corrupt_gt, num_floors=5, num_banks=3)
+
 
 def test_compute_balanced_bands_40_floors_6_banks_unconstrained_optimum() -> None:
     # Unconstrained RTT minimax optimum for (40, 6) yields [11, 8, 6, 5, 5, 4]:
