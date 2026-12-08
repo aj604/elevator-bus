@@ -23,7 +23,12 @@ from elevator_bus.cost_dispatchers import (
     PassengerProjection,
     rollout_car,
 )
-from elevator_bus.engine import InvalidAssignmentError, run_simulation
+from elevator_bus.engine import (
+    InvalidAssignmentError,
+    SimulationSession,
+    TickStepResult,
+    run_simulation,
+)
 from elevator_bus.idle_policies import (
     AdaptiveIdlePolicy,
     ReturnToLobbyIdlePolicy,
@@ -97,7 +102,9 @@ from elevator_bus.viewer import (
     write_viewer_html,
 )
 from elevator_bus.workloads import (
+    LIVE_FEED_MODES,
     WORKLOAD_GENERATORS,
+    LiveFeedGenerator,
     generate_down_peak,
     generate_midday_interfloor,
     generate_tall_building_stress,
@@ -192,6 +199,8 @@ __all__ = [
     "FairCostDispatcher",
     "IdlePolicy",
     "InvalidAssignmentError",
+    "LIVE_FEED_MODES",
+    "LiveFeedGenerator",
     "NearestCarDispatcher",
     "PassengerEvent",
     "PassengerProjection",
@@ -204,11 +213,13 @@ __all__ = [
     "ShaftLayout",
     "ShaftPosition",
     "SimulationConfig",
+    "SimulationSession",
     "SpreadIdlePolicy",
     "StayIdlePolicy",
     "SummaryStats",
     "SystemSnapshot",
     "TickSnapshot",
+    "TickStepResult",
     "TimingConfig",
     "UnknownStrategyError",
     "WORKLOAD_GENERATORS",
