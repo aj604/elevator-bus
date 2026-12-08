@@ -18,6 +18,7 @@ from elevator_bus import (
     FairCostDispatcher,
     LiveFeedGenerator,
     NearestCarDispatcher,
+    PassengerEvent,
     Request,
     ReturnToLobbyIdlePolicy,
     RoundRobinDispatcher,
@@ -31,9 +32,11 @@ from elevator_bus import (
     ZoneBasedDispatcher,
     aggregate_idle_share,
     build_banking_served_floors,
+    build_viewer_payload,
     compute_summary,
     generate_midday_interfloor,
     generate_up_peak,
+    render_viewer_html,
     run_simulation,
     serves_trip,
 )
@@ -439,10 +442,10 @@ def test_live_feed_rate_and_mode_updates_mid_stream() -> None:
     assert sum(1 for r in down_reqs if r.dest == 1) / len(down_reqs) > 0.70
     assert down_reqs[0].id == f"live-{count_before + 1}"
 
-    # Large arrival_rate (> 30.0) exercises step-scaled Poisson without underflow.
-    gen.set_arrival_rate(40.0)
+    # Large arrival_rate (> 709) exercises step-scaled Poisson without math.exp overflow.
+    gen.set_arrival_rate(800.0)
     big_batch = gen.next_tick(450)
-    assert 15 <= len(big_batch) <= 75
+    assert 650 <= len(big_batch) <= 950
 
     # Invalid updates raise ValueError and preserve existing state.
     with pytest.raises(ValueError, match="arrival_rate"):
@@ -452,7 +455,7 @@ def test_live_feed_rate_and_mode_updates_mid_stream() -> None:
     with pytest.raises(ValueError, match="Unknown live feed mode"):
         gen.set_mode("invalid_mode")
     assert gen.mode == "down_peak"
-    assert gen.arrival_rate == 40.0
+    assert gen.arrival_rate == 800.0
 
     with pytest.raises(ValueError, match="tick"):
         gen.next_tick(-1)
@@ -592,6 +595,19 @@ def test_endless_2000_tick_bounded_session_no_starvation_or_unbounded_memory() -
         assert res_b.idle_share == pytest.approx(res_u.idle_share)
         assert res_b.throughput_per_100_ticks == pytest.approx(res_u.throughput_per_100_ticks)
 
+        if t == 205:
+            # Verify early eviction regime (0 < base_tick=6 < max_history_ticks=200).
+            early_log = bounded.to_event_log()
+            assert [snap.tick for snap in early_log.ticks] == list(range(200))
+            early_req_pids = {
+                ev.passenger_id
+                for ev in early_log.events
+                if ev.event_type is EventType.REQUESTED
+            }
+            assert early_req_pids
+            assert {ev.passenger_id for ev in early_log.events} == early_req_pids
+            assert all(0 <= ev.tick < 200 for ev in early_log.events)
+
         if t == 600:
             mid_recent_id_count = len(bounded._recent_id_counts)
 
@@ -621,18 +637,63 @@ def test_endless_2000_tick_bounded_session_no_starvation_or_unbounded_memory() -
     assert 0.0 <= last.idle_share <= 1.0
     assert last.throughput_per_100_ticks > 20.0
 
-    # to_event_log() produces a valid, serializable EventLog capped to the last 200 ticks.
+    # to_event_log() produces a valid, serializable EventLog rebased to 0..199 without orphans.
     bounded_log = bounded.to_event_log()
     assert len(bounded_log.ticks) == 200
-    assert bounded_log.ticks[0].tick == 1800
-    assert bounded_log.ticks[-1].tick == 1999
-    assert all(1800 <= ev.tick <= 1999 for ev in bounded_log.events)
+    assert [snap.tick for snap in bounded_log.ticks] == list(range(200))
+    for i, snap in enumerate(bounded_log.ticks):
+        assert snap.elevators == all_results[1800 + i].snapshot.elevators
+
+    raw_window_events = [ev for res in all_results[1800:] for ev in res.events]
+    window_req_pids = {
+        ev.passenger_id
+        for ev in raw_window_events
+        if ev.event_type is EventType.REQUESTED
+    }
+    raw_all_pids = {ev.passenger_id for ev in raw_window_events}
+    # Confirm pre-window orphan events existed in the raw slice and were filtered out.
+    assert raw_all_pids - window_req_pids
+
+    expected_rebased_events = tuple(
+        PassengerEvent(
+            tick=ev.tick - 1800,
+            event_type=ev.event_type,
+            passenger_id=ev.passenger_id,
+            elevator_id=ev.elevator_id,
+            floor=ev.floor,
+            source=ev.source,
+            dest=ev.dest,
+        )
+        for ev in raw_window_events
+        if ev.passenger_id in window_req_pids
+    )
+    assert bounded_log.events == expected_rebased_events
+    assert all(0 <= ev.tick < 200 for ev in bounded_log.events)
+    assert {ev.passenger_id for ev in bounded_log.events} == window_req_pids
+
     reloaded = EventLog.from_json(bounded_log.to_json())
     assert reloaded.to_json() == bounded_log.to_json()
     assert reloaded.ticks == bounded_log.ticks
     assert reloaded.events == bounded_log.events
+
     summary = compute_summary(bounded_log)
     assert summary.total_ticks == 200
+    assert summary.total_passengers > 0
+    in_window_boarded = sum(
+        1 for ev in bounded_log.events if ev.event_type is EventType.BOARDED
+    )
+    carried_sum = sum(e.passengers_carried for e in summary.elevators)
+    assert carried_sum == in_window_boarded
+    assert carried_sum >= summary.total_passengers
+    assert summary.wait_time is not None and summary.total_time is not None
+    assert summary.wait_time.min >= 0.0
+    assert summary.total_time.min >= 0.0
+
+    payload = build_viewer_payload(bounded_log)
+    assert payload["event_log"]["ticks"][0]["tick"] == 0
+    assert payload["event_log"]["ticks"][-1]["tick"] == 199
+    viewer_html = render_viewer_html(bounded_log)
+    assert '<script id="elevator-bus-data" type="application/json">' in viewer_html
 
     # No starvation: high delivery ratio at tick 2,000 and full drain completes promptly.
     assert bounded.total_requested > 600
@@ -653,8 +714,15 @@ def test_bounded_session_rejects_duplicate_of_active_and_recent_ids() -> None:
     )
 
     # Passenger "slow" goes 1 -> 10, taking > 5 ticks so its request tick ages out while active.
-    res0 = session.step([Request(time=0, id="slow", source=1, dest=10)])
-    assert res0.rejected == ()
+    # Include a same-tick duplicate ID to verify intra-tick deduplication on bounded sessions.
+    res0 = session.step(
+        [
+            Request(time=0, id="slow", source=1, dest=10),
+            Request(time=0, id="slow", source=1, dest=2),
+        ]
+    )
+    assert len(res0.rejected) == 1
+    assert "duplicate passenger id 'slow'" in res0.rejected[0].reason
     for _ in range(7):
         session.step()
     assert "slow" in session._active_request_ticks

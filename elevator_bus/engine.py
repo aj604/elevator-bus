@@ -886,12 +886,47 @@ class SimulationSession:
         )
 
     def to_event_log(self) -> EventLog:
-        """Snapshot the retained history into a valid, serializable EventLog."""
+        """Snapshot the retained history into a valid, serializable EventLog.
+
+        When bounded history (`max_history_ticks`) has evicted earlier ticks,
+        retained tick snapshots and events are rebased to start at ``0`` and
+        orphaned events for passengers requested before the retained window are
+        excluded so offline summaries and HTML playback stay consistent.
+        """
         if self._tick_snapshots:
-            ticks = tuple(self._tick_snapshots)
+            base_tick = self._tick_snapshots[0].tick
+            if base_tick > 0:
+                ticks = tuple(
+                    TickSnapshot(tick=snap.tick - base_tick, elevators=snap.elevators)
+                    for snap in self._tick_snapshots
+                )
+                raw_events = tuple(
+                    ev for bucket in self._events_by_tick for ev in bucket
+                )
+                window_pids = {
+                    ev.passenger_id
+                    for ev in raw_events
+                    if ev.event_type is EventType.REQUESTED
+                }
+                events = tuple(
+                    PassengerEvent(
+                        tick=ev.tick - base_tick,
+                        event_type=ev.event_type,
+                        passenger_id=ev.passenger_id,
+                        elevator_id=ev.elevator_id,
+                        floor=ev.floor,
+                        source=ev.source,
+                        dest=ev.dest,
+                    )
+                    for ev in raw_events
+                    if ev.passenger_id in window_pids
+                )
+            else:
+                ticks = tuple(self._tick_snapshots)
+                events = tuple(ev for bucket in self._events_by_tick for ev in bucket)
         else:
             ticks = (_snapshot_tick(self._cars, 0),)
-        events = tuple(ev for bucket in self._events_by_tick for ev in bucket)
+            events = ()
         rejected = tuple(row for bucket in self._rejected_by_tick for row in bucket)
         return EventLog(
             config=self._config,
