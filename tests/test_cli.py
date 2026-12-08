@@ -406,7 +406,9 @@ def test_compare_cli_viewer_out_compare_pair_and_collision_guards(
     assert viewer_default.is_file()
     payload = extract_viewer_payload(viewer_default.read_text(encoding="utf-8"))
     assert payload["mode"] == "comparison"
-    assert [r["label"] for r in payload["runs"]] == ["round_robin", "cost_based"]
+    assert [r["label"] for r in payload["runs"]] == ["round_robin", "nearest_car", "cost_based"]
+    runs_by_id = {r["id"]: r["label"] for r in payload["runs"]}
+    assert [runs_by_id[rid] for rid in payload["active_pair"]] == ["round_robin", "cost_based"]
 
     # 2. Explicit --compare-pair works even when a label contains a comma inside parentheses.
     cmp_pair_out = tmp_path / "cmp_pair"
@@ -434,7 +436,16 @@ def test_compare_cli_viewer_out_compare_pair_and_collision_guards(
     assert rc == 0
     capsys.readouterr()
     pair_payload = extract_viewer_payload(viewer_pair.read_text(encoding="utf-8"))
-    assert [r["label"] for r in pair_payload["runs"]] == ["round_robin", "fair_cost(w=2,a=3)"]
+    assert [r["label"] for r in pair_payload["runs"]] == [
+        "round_robin",
+        "fair_cost(w=0,a=3)",
+        "fair_cost(w=2,a=3)",
+    ]
+    pair_by_id = {r["id"]: r["label"] for r in pair_payload["runs"]}
+    assert [pair_by_id[rid] for rid in pair_payload["active_pair"]] == [
+        "round_robin",
+        "fair_cost(w=2,a=3)",
+    ]
 
     # 3. Validation errors and collision guards prevent writing any outputs.
     guard_out = tmp_path / "guard_out"

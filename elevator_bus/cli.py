@@ -32,7 +32,7 @@ from elevator_bus import (
     run_comparison,
     simulate,
     write_comparison_outputs,
-    write_comparison_viewer_html,
+    write_multi_comparison_viewer_html,
     write_positions_csv,
     write_summary,
     write_viewer_html,
@@ -317,7 +317,9 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "Comparison mode: run 'python -m elevator_bus compare --help' to compare "
-            "dispatchers, idle policies, fairness weights, or express banking layouts."
+            "dispatchers, idle policies, fairness weights, or express banking layouts. "
+            "Interactive Studio: run 'python -m elevator_bus studio --help' to launch "
+            "the local web Launchpad."
         ),
     )
     _add_workload_source_args(parser)
@@ -732,12 +734,10 @@ def _run_compare_cli(argv: Sequence[str]) -> int:
     if args.viewer_out is not None and viewer_pair is not None:
         run_a, run_b = viewer_pair
         try:
-            write_comparison_viewer_html(
-                run_a.event_log,
-                run_b.event_log,
+            write_multi_comparison_viewer_html(
+                result,
                 args.viewer_out,
-                label_a=run_a.label,
-                label_b=run_b.label,
+                default_pair=(run_a.label, run_b.label),
             )
         except OSError as exc:
             parser.error(f"cannot write comparison viewer to {args.viewer_out}: {exc}")
@@ -746,8 +746,16 @@ def _run_compare_cli(argv: Sequence[str]) -> int:
     return 0
 
 
+def _run_studio_cli(argv: Sequence[str]) -> int:
+    from elevator_bus.studio import main as studio_main
+
+    return studio_main(argv)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
     if args_list and args_list[0] == "compare":
         return _run_compare_cli(args_list[1:])
+    if args_list and args_list[0] == "studio":
+        return _run_studio_cli(args_list[1:])
     return _run_single_cli(args_list)
