@@ -134,25 +134,28 @@ MAX_INFERRED_FLOORS = 200
 
 
 def infer_num_floors(requests: Iterable[Any], *, minimum: int) -> int:
-    """Highest floor any request references, never below `minimum`.
+    """Highest floor any plausible request references, never below `minimum`.
 
-    Used only when the caller gives no floor count; floors above
-    `MAX_INFERRED_FLOORS` are ignored and left for validation to reject.
+    Used only when the caller gives no floor count. A row sizes the building only
+    if both endpoints are distinct floors in `1..MAX_INFERRED_FLOORS`; any other
+    row is certain to be rejected, so it must not reshape the building (and its
+    banking) for the valid rows.
     """
     highest = minimum
     for row in requests:
         if isinstance(row, Request):
-            floors: tuple[Any, ...] = (row.source, row.dest)
+            raw_src, raw_dest = row.source, row.dest
         elif isinstance(row, Mapping):
-            floors = (row.get("source"), row.get("dest"))
+            raw_src, raw_dest = row.get("source"), row.get("dest")
         elif isinstance(row, (tuple, list)) and len(row) == 4:
-            floors = (row[2], row[3])
+            raw_src, raw_dest = row[2], row[3]
         else:
             continue
-        for raw in floors:
-            floor = _parse_int(raw)
-            if floor is not None and highest < floor <= MAX_INFERRED_FLOORS:
-                highest = floor
+        src, dest = _parse_int(raw_src), _parse_int(raw_dest)
+        if src is None or dest is None or src == dest:
+            continue
+        if 1 <= src <= MAX_INFERRED_FLOORS and 1 <= dest <= MAX_INFERRED_FLOORS:
+            highest = max(highest, src, dest)
     return highest
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -615,6 +616,42 @@ def test_simulate_infers_floors_when_num_floors_is_omitted() -> None:
 
     # In-range workloads keep the 10-floor default.
     assert simulate([(0, "p", 1, 5)]).config.num_floors == 10
+
+    # An iterator that reuses one mutable row object still yields distinct requests.
+    def reused_rows() -> Any:
+        row: dict[str, Any] = {}
+        for i in range(2):
+            row.update(time=i, id=str(i), source=1, dest=8 + i)
+            yield row
+
+    reused_log = simulate(reused_rows())
+    assert not reused_log.rejected
+    assert {e.passenger_id for e in reused_log.events} == {"0", "1"}
+
+
+def test_rejected_rows_do_not_size_the_building(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from elevator_bus import EventLog, simulate
+
+    # A row with one out-of-ceiling endpoint or source == dest never resizes the building.
+    assert simulate([(0, "ok", 1, 12), (0, "typo", 21, 999999)]).config.num_floors == 12
+    assert simulate([(0, "ok", 1, 12), (0, "same", 30, 30)]).config.num_floors == 12
+    assert simulate([(0, "ok", 1, 12), (0, "neg", -3, 40)]).config.num_floors == 12
+
+    # Under banking, a typo row must not push a valid trip out of every bank.
+    csv_path = tmp_path / "in.csv"
+    csv_path.write_text("time,id,source,dest\n0,valid,10,12\n0,typo,21,999999\n", encoding="utf-8")
+    log_path = tmp_path / "run.json"
+    assert cli_main([
+        str(csv_path), "--banking-mode", "equal_bands",
+        "--output-dir", str(tmp_path / "out"), "--event-log-out", str(log_path),
+    ]) == 0
+    out = capsys.readouterr().out
+    assert "Passengers served: 1 | Rejected rows: 1" in out
+    log = EventLog.from_json(log_path.read_text(encoding="utf-8"))
+    assert log.config.num_floors == 12
+    assert "source floor 21 out of range 1..12" in log.rejected[0].reason
 
 
 def test_clean_room_stdlib_isolated_cli_and_viewer_smoke(tmp_path: Path) -> None:

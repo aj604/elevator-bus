@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -144,7 +145,12 @@ def simulate(
     highest floor the requests reference (at least the default floor count).
     """
     if num_floors is None and config is None:
-        requests = list(requests)
+        # Buffer the rows to size the building before the run. Mutable rows are
+        # copied as they are consumed, so an iterator that reuses one row object
+        # still yields distinct requests.
+        requests = [
+            copy.copy(row) if isinstance(row, (Mapping, list)) else row for row in requests
+        ]
         num_floors = infer_num_floors(requests, minimum=SimulationConfig().num_floors)
     # Unset (None) parameters are dropped so the dataclass defaults apply.
     timing_kwargs = _given(

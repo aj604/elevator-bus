@@ -3,7 +3,7 @@
 A deterministic, discrete-time **destination-dispatch elevator system simulator** in pure Python — with pluggable scheduling algorithms, adaptive idle staging, RTT-balanced express banking, offline Three.js 3D/2D replays, and a zero-dependency local interactive **Studio** web app.
 
 - **Zero runtime dependencies:** Simulation engine, CSV/summary outputs, comparison runner, offline 3D HTML viewer generator (with vendored Three.js), and local Studio server all run on the **Python 3.11+ standard library only** (`pytest>=8.0` is used only for the test suite).
-- **Full transparency:** Every physical rule, stop-timing phase, dispatch contract, and validation invariant is documented below and enforced by 392 automated tests, including a 360-cell deterministic invariant fuzz matrix.
+- **Full transparency:** Every physical rule, stop-timing phase, dispatch contract, and validation invariant is documented below and enforced by 393 automated tests, including a 360-cell deterministic invariant fuzz matrix.
 
 ---
 
@@ -76,7 +76,7 @@ Per-elevator stats:
   Elevator 3: carried=0  peak_load=0  idle_ticks=56  idle_share=100.0%
 ```
 
-Every flag is optional: `python3 -m elevator_bus examples/sample.csv` also serves all 3 passengers. When `--floors` is omitted for a CSV, the building is sized to the highest floor the CSV references (at least `10`, capped at `200`) and a `note:` line on stderr reports the inferred value.
+Every flag is optional: `python3 -m elevator_bus examples/sample.csv` also serves all 3 passengers. When `--floors` is omitted for a CSV, the building is sized to the highest floor the CSV references (at least `10`, ignoring rows that would be rejected anyway, such as a floor above `200`) and, whenever that raises the count above `10`, a `note:` line on stderr reports the inferred value.
 
 #### `positions.csv` output format
 
@@ -567,7 +567,7 @@ Run the full test suite (requires `pytest>=8.0`):
 python3 -m pytest -q   # or: make test
 ```
 
-- **392 tests** covering engine state transitions, exact hand-calculated `2t + n*t` and `0t` timings, FIFO boarding / LIFO alighting, reverse-direction pickup chasing, `REPOSITIONING` preemption, validation edge cases, all dispatchers and idle policies, `SimulationSession` / `LiveFeedGenerator` parity, offline viewer payloads, and Studio HTTP/QA regression tests.
+- **393 tests** covering engine state transitions, exact hand-calculated `2t + n*t` and `0t` timings, FIFO boarding / LIFO alighting, reverse-direction pickup chasing, `REPOSITIONING` preemption, validation edge cases, all dispatchers and idle policies, `SimulationSession` / `LiveFeedGenerator` parity, offline viewer payloads, and Studio HTTP/QA regression tests.
 - **360-cell deterministic invariant fuzz matrix** (`tests/test_invariants_fuzz.py`): crosses all **5 dispatchers × 4 idle policies × 2 dwell modes (`0t`, `2t + n*t`) × 3 banking modes × 3 tight capacities (`1, 2, 4`)** with burst workloads, asserting universal invariants (zero missed deliveries, capacity compliance, direction consistency, FIFO/LIFO ordering, express floor constraints, `no-peeking` spy wrappers, `EventLog` JSON round-trip equality, and bit-for-bit repeat-run determinism), plus **20 causal prefix-invariance tests** verifying that future requests after tick `T` never alter any state or event at `<= T`.
 - **CI matrix** (`.github/workflows/ci.yml`): runs on **Python 3.11, 3.12, and 3.13**, executing a **zero-dependency stdlib smoke test** (`python -m elevator_bus examples/sample.csv --floors 60 --elevators 4`) before installing `pytest` and running the full suite.
 
