@@ -414,3 +414,55 @@ def test_compare_cli_viewer_out_compare_pair_and_collision_guards(
         assert expected in err and "Traceback" not in err
         assert not guard_out.exists()
         assert csv_path.read_text(encoding="utf-8") == SAMPLE
+
+
+def test_example_csvs_run_out_of_the_box(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    sample_csv = repo_root / "examples" / "sample.csv"
+    rush_csv = repo_root / "examples" / "morning_rush.csv"
+    assert sample_csv.is_file()
+    assert rush_csv.is_file()
+
+    # Exact smoke command from CI / assignment prompt.
+    sample_out = tmp_path / "sample_out"
+    proc_sample = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "elevator_bus",
+            str(sample_csv),
+            "--floors",
+            "60",
+            "--elevators",
+            "4",
+            "--output-dir",
+            str(sample_out),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_sample.returncode == 0, proc_sample.stderr
+    assert "Passengers served: 3 | Rejected rows: 0" in proc_sample.stdout
+    assert (sample_out / "positions.csv").is_file()
+    assert (sample_out / "summary.txt").is_file()
+
+    # morning_rush.csv works with default flags out-of-the-box.
+    rush_out = tmp_path / "rush_out"
+    proc_rush = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "elevator_bus",
+            str(rush_csv),
+            "--output-dir",
+            str(rush_out),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_rush.returncode == 0, proc_rush.stderr
+    assert "Passengers served: 30 | Rejected rows: 0" in proc_rush.stdout
+    assert (rush_out / "positions.csv").is_file()
+    assert (rush_out / "summary.txt").is_file()
