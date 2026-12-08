@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+import math
+from collections import defaultdict, deque
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -130,14 +131,31 @@ def _normalize_id(raw_id: Any) -> str:
     return str(raw_id).strip() if raw_id is not None else ""
 
 
-def _validate_requests(
+def _percentile(sorted_vals: Sequence[int], pct: float) -> float:
+    """Linear-interpolation percentile (R-7) on a non-empty sorted sequence."""
+    n = len(sorted_vals)
+    if n == 1:
+        return float(sorted_vals[0])
+    pos = (n - 1) * (pct / 100.0)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return float(sorted_vals[lo])
+    frac = pos - lo
+    return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
+
+
+def _validate_request_batch(
     raw_requests: Iterable[Any],
     config: SimulationConfig,
+    served_sets: tuple[frozenset[int], ...],
+    *,
+    is_id_seen: Callable[[str], bool],
+    mark_id_seen: Callable[[str], None],
+    expected_tick: int | None = None,
 ) -> tuple[list[Request], list[RejectedRow]]:
     valid: list[Request] = []
     rejected: list[RejectedRow] = []
-    seen_ids: set[str] = set()
-    served_sets = config.resolved_served_floors()
 
     for idx, row in enumerate(raw_requests):
         if isinstance(row, Request):
@@ -152,7 +170,7 @@ def _validate_requests(
                 # A structurally rejected row still claims its id (SPEC "Validation").
                 pid = _normalize_id(row.get("id"))
                 if pid:
-                    seen_ids.add(pid)
+                    mark_id_seen(pid)
                 rejected.append(RejectedRow(row, f"missing field {exc}", idx))
                 continue
         elif isinstance(row, (tuple, list)):
@@ -167,13 +185,22 @@ def _validate_requests(
             continue
 
         pid = _normalize_id(raw_id)
-        is_duplicate = bool(pid) and pid in seen_ids
+        is_duplicate = bool(pid) and is_id_seen(pid)
         if pid:
-            seen_ids.add(pid)
+            mark_id_seen(pid)
 
         time_val = _parse_int(raw_time)
         if time_val is None or time_val < 0:
             rejected.append(RejectedRow(row, f"invalid time {raw_time!r}", idx))
+            continue
+        if expected_tick is not None and time_val != expected_tick:
+            rejected.append(
+                RejectedRow(
+                    row,
+                    f"request time {time_val} does not match current tick {expected_tick}",
+                    idx,
+                )
+            )
             continue
 
         if not pid:
@@ -213,6 +240,21 @@ def _validate_requests(
 
         valid.append(Request(time=time_val, id=pid, source=src_val, dest=dest_val))
 
+    return valid, rejected
+
+
+def _validate_requests(
+    raw_requests: Iterable[Any],
+    config: SimulationConfig,
+) -> tuple[list[Request], list[RejectedRow]]:
+    seen_ids: set[str] = set()
+    valid, rejected = _validate_request_batch(
+        raw_requests,
+        config,
+        config.resolved_served_floors(),
+        is_id_seen=seen_ids.__contains__,
+        mark_id_seen=seen_ids.add,
+    )
     # Stable sort by time, preserving original file order within each tick.
     valid.sort(key=lambda r: r.time)
     return valid, rejected
@@ -534,6 +576,333 @@ def _snapshot_tick(cars: Sequence[_CarState], tick: int) -> TickSnapshot:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class TickStepResult:
+    """Snapshot, events, rejected inputs, and rolling metrics for a single tick."""
+
+    snapshot: TickSnapshot
+    events: tuple[PassengerEvent, ...]
+    rejected: tuple[RejectedRow, ...]
+    total_requested: int
+    total_delivered: int
+    active_waiting: int
+    active_riding: int
+    missed_pickups: int
+    avg_wait: float | None
+    p95_wait: float | None
+    max_wait: float | None
+    avg_total: float | None
+    idle_share: float
+    throughput_per_100_ticks: float
+
+    @property
+    def tick(self) -> int:
+        return self.snapshot.tick
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tick": self.snapshot.tick,
+            "snapshot": self.snapshot.to_dict(),
+            "events": [e.to_dict() for e in self.events],
+            "rejected": [r.to_dict() for r in self.rejected],
+            "metrics": {
+                "total_requested": self.total_requested,
+                "total_delivered": self.total_delivered,
+                "active_waiting": self.active_waiting,
+                "active_riding": self.active_riding,
+                "missed_pickups": self.missed_pickups,
+                "avg_wait": self.avg_wait,
+                "p95_wait": self.p95_wait,
+                "max_wait": self.max_wait,
+                "avg_total": self.avg_total,
+                "idle_share": self.idle_share,
+                "throughput_per_100_ticks": self.throughput_per_100_ticks,
+            },
+        }
+
+
+class SimulationSession:
+    """Stateful tick-by-tick elevator simulation sharing the canonical 5-step pipeline."""
+
+    def __init__(
+        self,
+        config: SimulationConfig,
+        dispatcher: Dispatcher,
+        idle_policy: IdlePolicy,
+        *,
+        max_history_ticks: int | None = None,
+        rolling_window: int | None = None,
+    ) -> None:
+        if max_history_ticks is not None and (
+            not isinstance(max_history_ticks, int)
+            or isinstance(max_history_ticks, bool)
+            or max_history_ticks < 1
+        ):
+            raise ValueError(
+                f"max_history_ticks must be an integer >= 1 or None, got {max_history_ticks!r}"
+            )
+        if rolling_window is not None and (
+            not isinstance(rolling_window, int)
+            or isinstance(rolling_window, bool)
+            or rolling_window < 1
+        ):
+            raise ValueError(
+                f"rolling_window must be an integer >= 1 or None, got {rolling_window!r}"
+            )
+
+        self._config = config
+        self._dispatcher = dispatcher
+        self._idle_policy = idle_policy
+        self._max_history_ticks = max_history_ticks
+
+        dispatcher.reset(config)
+        idle_policy.reset(config)
+
+        self._served_sets = config.resolved_served_floors()
+        start_floors = config.resolved_starting_floors()
+        self._cars = [
+            _CarState(
+                id=i,
+                floor=start_floors[i],
+                capacity=config.capacity,
+                served_floors=self._served_sets[i],
+            )
+            for i in range(config.num_elevators)
+        ]
+
+        self._tick = 0
+        self._tick_snapshots: deque[TickSnapshot] = deque(maxlen=max_history_ticks)
+        self._events_by_tick: deque[tuple[PassengerEvent, ...]] = deque(
+            maxlen=max_history_ticks
+        )
+        self._rejected_by_tick: deque[tuple[RejectedRow, ...]] = deque(
+            maxlen=max_history_ticks
+        )
+
+        # Passenger ID tracking: unbounded set when history is unbounded;
+        # O(max_history_ticks + active) refcounted sliding window when bounded.
+        self._seen_ids: set[str] | None = set() if max_history_ticks is None else None
+        self._recent_ids_by_tick: deque[tuple[str, ...]] = deque()
+        self._recent_id_counts: dict[str, int] = {}
+        self._active_request_ticks: dict[str, int] = {}
+
+        # Cumulative counters and rolling latency windows.
+        self._total_requested = 0
+        self._total_delivered = 0
+        self._missed_pickups = 0
+        self._cumulative_idle_car_ticks = 0
+
+        if rolling_window is not None:
+            metrics_maxlen: int | None = rolling_window
+        elif max_history_ticks is not None:
+            metrics_maxlen = max(200, max_history_ticks)
+        else:
+            metrics_maxlen = None
+        self._metrics_maxlen = metrics_maxlen
+        self._wait_samples: deque[int] = deque(maxlen=metrics_maxlen)
+        self._total_samples: deque[int] = deque(maxlen=metrics_maxlen)
+        self._wait_sum = 0
+        self._total_sum = 0
+        self._wait_stats_dirty = False
+        self._cached_avg_wait: float | None = None
+        self._cached_p95_wait: float | None = None
+        self._cached_max_wait: float | None = None
+
+    @property
+    def config(self) -> SimulationConfig:
+        return self._config
+
+    @property
+    def dispatcher(self) -> Dispatcher:
+        return self._dispatcher
+
+    @property
+    def idle_policy(self) -> IdlePolicy:
+        return self._idle_policy
+
+    @property
+    def tick(self) -> int:
+        return self._tick
+
+    @property
+    def max_history_ticks(self) -> int | None:
+        return self._max_history_ticks
+
+    @property
+    def total_requested(self) -> int:
+        return self._total_requested
+
+    @property
+    def total_delivered(self) -> int:
+        return self._total_delivered
+
+    @property
+    def missed_pickups(self) -> int:
+        return self._missed_pickups
+
+    @property
+    def active_waiting(self) -> int:
+        return sum(len(c.waiting) for c in self._cars)
+
+    @property
+    def active_riding(self) -> int:
+        return sum(len(c.onboard) for c in self._cars)
+
+    def _record_wait(self, wait_ticks: int) -> None:
+        if self._metrics_maxlen is not None and len(self._wait_samples) == self._metrics_maxlen:
+            self._wait_sum -= self._wait_samples[0]
+        self._wait_samples.append(wait_ticks)
+        self._wait_sum += wait_ticks
+        self._wait_stats_dirty = True
+
+    def _record_total(self, total_ticks: int) -> None:
+        if self._metrics_maxlen is not None and len(self._total_samples) == self._metrics_maxlen:
+            self._total_sum -= self._total_samples[0]
+        self._total_samples.append(total_ticks)
+        self._total_sum += total_ticks
+
+    def _commit_bounded_ids(self, claimed_ids: tuple[str, ...]) -> None:
+        assert self._max_history_ticks is not None
+        if len(self._recent_ids_by_tick) == self._max_history_ticks:
+            evicted = self._recent_ids_by_tick.popleft()
+            for old_pid in evicted:
+                remaining = self._recent_id_counts[old_pid] - 1
+                if remaining <= 0:
+                    del self._recent_id_counts[old_pid]
+                else:
+                    self._recent_id_counts[old_pid] = remaining
+        self._recent_ids_by_tick.append(claimed_ids)
+        for pid in claimed_ids:
+            self._recent_id_counts[pid] = self._recent_id_counts.get(pid, 0) + 1
+
+    def step(self, new_requests: Sequence[Request] | Iterable[Any] = ()) -> TickStepResult:
+        """Advance the simulation by one tick with optional requests arriving at `self.tick`."""
+        tick = self._tick
+        claimed_this_tick: list[str] = []
+        claimed_set: set[str] = set()
+
+        def _is_seen(pid: str) -> bool:
+            if pid in claimed_set:
+                return True
+            if self._seen_ids is not None:
+                return pid in self._seen_ids
+            return pid in self._active_request_ticks or pid in self._recent_id_counts
+
+        def _mark_seen(pid: str) -> None:
+            if pid not in claimed_set:
+                claimed_set.add(pid)
+                claimed_this_tick.append(pid)
+
+        valid_requests, rejected_rows = _validate_request_batch(
+            new_requests,
+            self._config,
+            self._served_sets,
+            is_id_seen=_is_seen,
+            mark_id_seen=_mark_seen,
+            expected_tick=tick,
+        )
+
+        tick_events: list[PassengerEvent] = []
+        revealed = tuple(valid_requests)
+
+        _advance_cars(self._cars, self._config.num_floors, tick)
+        _assign_revealed_requests(
+            revealed, self._cars, self._dispatcher, self._config, tick, tick_events
+        )
+        _process_stops(self._cars, self._config.timing, tick, tick_events)
+        _resolve_movement_and_idle(
+            self._cars, self._idle_policy, self._config, revealed, tick
+        )
+        snapshot = _snapshot_tick(self._cars, tick)
+
+        for ev in tick_events:
+            if ev.event_type is EventType.REQUESTED:
+                self._active_request_ticks[ev.passenger_id] = ev.tick
+                self._total_requested += 1
+            elif ev.event_type is EventType.BOARDED:
+                rt = self._active_request_ticks[ev.passenger_id]
+                self._record_wait(ev.tick - rt)
+            elif ev.event_type is EventType.ALIGHTED:
+                rt = self._active_request_ticks.pop(ev.passenger_id)
+                self._record_total(ev.tick - rt)
+                self._total_delivered += 1
+                if self._seen_ids is None:
+                    _mark_seen(ev.passenger_id)
+            elif ev.event_type is EventType.MISSED_PICKUP:
+                self._missed_pickups += 1
+
+        if self._seen_ids is not None:
+            self._seen_ids.update(claimed_this_tick)
+        else:
+            self._commit_bounded_ids(tuple(claimed_this_tick))
+
+        events_tuple = tuple(tick_events)
+        rejected_tuple = tuple(rejected_rows)
+        self._tick_snapshots.append(snapshot)
+        self._events_by_tick.append(events_tuple)
+        self._rejected_by_tick.append(rejected_tuple)
+
+        self._tick += 1
+        ticks_elapsed = self._tick
+
+        self._cumulative_idle_car_ticks += sum(
+            1
+            for c in self._cars
+            if c.door_state in (DoorState.IDLE, DoorState.REPOSITIONING)
+        )
+        idle_share = self._cumulative_idle_car_ticks / (
+            ticks_elapsed * self._config.num_elevators
+        )
+        throughput_per_100_ticks = (self._total_delivered / ticks_elapsed) * 100.0
+
+        if self._wait_stats_dirty:
+            sorted_waits = sorted(self._wait_samples)
+            self._cached_avg_wait = self._wait_sum / len(sorted_waits)
+            self._cached_p95_wait = _percentile(sorted_waits, 95.0)
+            self._cached_max_wait = float(sorted_waits[-1])
+            self._wait_stats_dirty = False
+
+        avg_total = (
+            self._total_sum / len(self._total_samples)
+            if self._total_samples
+            else None
+        )
+
+        return TickStepResult(
+            snapshot=snapshot,
+            events=events_tuple,
+            rejected=rejected_tuple,
+            total_requested=self._total_requested,
+            total_delivered=self._total_delivered,
+            active_waiting=self.active_waiting,
+            active_riding=self.active_riding,
+            missed_pickups=self._missed_pickups,
+            avg_wait=self._cached_avg_wait,
+            p95_wait=self._cached_p95_wait,
+            max_wait=self._cached_max_wait,
+            avg_total=avg_total,
+            idle_share=idle_share,
+            throughput_per_100_ticks=throughput_per_100_ticks,
+        )
+
+    def to_event_log(self) -> EventLog:
+        """Snapshot the retained history into a valid, serializable EventLog."""
+        if self._tick_snapshots:
+            ticks = tuple(self._tick_snapshots)
+        else:
+            ticks = (_snapshot_tick(self._cars, 0),)
+        events = tuple(ev for bucket in self._events_by_tick for ev in bucket)
+        rejected = tuple(row for bucket in self._rejected_by_tick for row in bucket)
+        return EventLog(
+            config=self._config,
+            dispatcher_name=self._dispatcher.name,
+            idle_policy_name=self._idle_policy.name,
+            ticks=ticks,
+            events=events,
+            rejected=rejected,
+        )
+
+
 def run_simulation(
     requests: Iterable[Any],
     config: SimulationConfig,
@@ -541,49 +910,26 @@ def run_simulation(
     idle_policy: IdlePolicy,
 ) -> EventLog:
     """Run a deterministic discrete-time elevator simulation and return the EventLog."""
-    dispatcher.reset(config)
-    idle_policy.reset(config)
-
+    session = SimulationSession(config, dispatcher, idle_policy)
     valid_requests, rejected_rows = _validate_requests(requests, config)
     requests_by_tick: dict[int, list[Request]] = defaultdict(list)
     for req in valid_requests:
         requests_by_tick[req.time].append(req)
-
-    start_floors = config.resolved_starting_floors()
-    served_sets = config.resolved_served_floors()
-    cars = [
-        _CarState(
-            id=i,
-            floor=start_floors[i],
-            capacity=config.capacity,
-            served_floors=served_sets[i],
-        )
-        for i in range(config.num_elevators)
-    ]
-
-    tick_snapshots: list[TickSnapshot] = []
-    events: list[PassengerEvent] = []
     total_valid = len(valid_requests)
-    completed_count = 0
 
-    t = 0
     while True:
-        _advance_cars(cars, config.num_floors, t)
-        revealed = tuple(requests_by_tick.get(t, ()))
-        _assign_revealed_requests(revealed, cars, dispatcher, config, t, events)
-        completed_count += _process_stops(cars, config.timing, t, events)
-        _resolve_movement_and_idle(cars, idle_policy, config, revealed, t)
-        tick_snapshots.append(_snapshot_tick(cars, t))
-
-        if total_valid == 0 or completed_count == total_valid:
+        result = session.step(requests_by_tick.get(session.tick, ()))
+        if total_valid == 0 or result.total_delivered == total_valid:
             break
-        t += 1
 
-    return EventLog(
-        config=config,
-        dispatcher_name=dispatcher.name,
-        idle_policy_name=idle_policy.name,
-        ticks=tuple(tick_snapshots),
-        events=tuple(events),
-        rejected=tuple(rejected_rows),
-    )
+    log = session.to_event_log()
+    if rejected_rows:
+        return EventLog(
+            config=log.config,
+            dispatcher_name=log.dispatcher_name,
+            idle_policy_name=log.idle_policy_name,
+            ticks=log.ticks,
+            events=log.events,
+            rejected=tuple(rejected_rows),
+        )
+    return log
