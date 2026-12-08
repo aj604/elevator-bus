@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import shutil
@@ -1118,6 +1119,12 @@ def test_viewer_runtime_hot_reload_disposal_selector_live_streaming_and_topbar_i
     )
     single_rejected_payload = build_viewer_payload(single_rejected_log, banking_mode="equal_bands")
 
+    # Plain payloads WITHOUT explicit meta.banking_mode to exercise inferBankingMode() fallback
+    single_plain_unbanded = build_viewer_payload(single_clean_log)
+    single_plain_express_multi = build_viewer_payload(single_rejected_log)
+    single_plain_express_one = copy.deepcopy(single_plain_unbanded)
+    single_plain_express_one["building_layout"]["banks"][0]["is_express"] = True
+
     # 2) Multi-run comparison payload (3 runs from ComparisonResult with fairness & banking metadata)
     cmp_res = run_comparison(
         reqs,
@@ -1201,16 +1208,34 @@ def test_viewer_runtime_hot_reload_disposal_selector_live_streaming_and_topbar_i
     live_cmp_frames = []
     for t in range(30):
         batch = [Request(t, f"cp_{t}", 1, 7)] if t % 3 == 0 else []
-        live_cmp_frames.append({"a": sess_a.step(batch).to_dict(), "b": sess_b.step(batch).to_dict()})
+        batch_a = list(batch)
+        batch_b = list(batch)
+        if t == 18:
+            # Extra request on session B after mid-stream swap so A & B request totals diverge
+            batch_b.append(Request(t, "cp_b_only_18", 1, 4))
+        if t == 20:
+            # Post-swap rejected row only on session A to prove frame routing follows swapped liveSlot/id
+            batch_a.append((-1, "bad_cmp_a_20", 1, 5))
+        live_cmp_frames.append({"a": sess_a.step(batch_a).to_dict(), "b": sess_b.step(batch_b).to_dict()})
+
+    # Burst frame with 8 simultaneous arrivals for fixed paxCapacity overflow clamping check
+    sess_burst = SimulationSession(live_cfg, create_dispatcher("fair_cost"), create_idle_policy("stay"))
+    live_burst_frame = sess_burst.step(
+        [Request(0, f"burst_{k}", 1, 8) for k in range(8)]
+    ).to_dict()
 
     fixture = {
         "singleClean": single_clean_payload,
         "singleRejected": single_rejected_payload,
+        "singlePlainUnbanded": single_plain_unbanded,
+        "singlePlainExpressMulti": single_plain_express_multi,
+        "singlePlainExpressOne": single_plain_express_one,
         "multiCmp": multi_cmp_payload,
         "liveSingleInit": live_single_init,
         "liveSingleFrames": live_single_frames,
         "liveCmpInit": live_cmp_init,
         "liveCmpFrames": live_cmp_frames,
+        "liveBurstFrame": live_burst_frame,
     }
 
     harness_js = r"""
@@ -1243,12 +1268,31 @@ function makeClassList(initial = "") {
 function makeCtx2d() {
   const noop = () => {};
   return {
-    save: noop, restore: noop, scale: noop, clearRect: noop,
-    beginPath: noop, closePath: noop, moveTo: noop, lineTo: noop,
-    arc: noop, fill: noop, stroke: noop, fillRect: noop, strokeRect: noop,
-    fillText: noop, roundRect: noop, setLineDash: noop,
+    texts: [],
+    rects: [],
+    strokes: [],
+    _curPath: null,
+    save: noop, restore: noop, scale: noop,
+    clearRect() { this.texts = []; this.rects = []; this.strokes = []; this._curPath = null; },
+    beginPath() { this._curPath = []; },
+    closePath: noop,
+    moveTo(x, y) { if (!this._curPath) this._curPath = []; this._curPath.push({ x, y }); },
+    lineTo(x, y) { if (!this._curPath) this._curPath = []; this._curPath.push({ x, y }); },
+    arc: noop, fill: noop,
+    stroke() { if (this._curPath && this._curPath.length > 0) this.strokes.push(this._curPath.slice()); },
+    fillRect(x, y, w, h) { this.rects.push({ x, y, w, h }); },
+    strokeRect: noop,
+    fillText(text, x, y) { this.texts.push({ text: String(text), x, y }); },
+    roundRect: noop, setLineDash: noop,
     measureText: (s) => ({ width: String(s).length * 8 }),
   };
+}
+
+function countListeners(el) {
+  if (!el || !el.listeners) return 0;
+  let total = 0;
+  for (const set of el.listeners.values()) total += set.size;
+  return total;
 }
 
 function makeElement(tag, id = null, cls = "") {
@@ -1327,7 +1371,11 @@ function makeElement(tag, id = null, cls = "") {
       if (set) for (const fn of Array.from(set)) fn(ev);
     },
     click() { this.dispatchEvent({ type: "click", stopPropagation() {} }); },
-    getContext() { return makeCtx2d(); },
+    _ctx2d: null,
+    getContext() {
+      if (!this._ctx2d) this._ctx2d = makeCtx2d();
+      return this._ctx2d;
+    },
     getBoundingClientRect() { return { left: 0, top: 0, width: this.clientWidth, height: this.clientHeight }; },
     querySelector(sel) { return querySubtree(this, sel)[0] || null; },
     querySelectorAll(sel) { return querySubtree(this, sel); },
@@ -1489,6 +1537,9 @@ const stats = {
   instCreated: 0, instDisposed: 0,
   sceneChildrenAdded: 0,
   renderCalls: 0,
+  lastRenderedCam: null,
+  controlsRef: null,
+  paxBodyMeshes: [],
 };
 
 class Vec3 {
@@ -1530,9 +1581,11 @@ class Object3D {
   traverse(fn) { fn(this); for (const c of this.children) if (c && c.traverse) c.traverse(fn); }
 }
 class Geometry {
-  constructor() { this._disposed = false; stats.geoCreated++; }
+  constructor(kind = "geo") { this._kind = kind; this._disposed = false; stats.geoCreated++; }
   dispose() { if (!this._disposed) { this._disposed = true; stats.geoDisposed++; } }
 }
+class CylinderGeometry extends Geometry { constructor() { super("cylinder"); } }
+class SphereGeometry extends Geometry { constructor() { super("sphere"); } }
 class Material {
   constructor(opts = {}) { Object.assign(this, opts); this._disposed = false; stats.matCreated++; }
   dispose() { if (!this._disposed) { this._disposed = true; stats.matDisposed++; } }
@@ -1551,14 +1604,22 @@ class InstancedMesh extends Mesh {
   constructor(geometry, material, count) {
     super(geometry, material);
     this.isInstancedMesh = true;
+    this._capacity = count;
     this.count = count;
     this.instanceMatrix = { needsUpdate: false };
     this.instanceColor = { needsUpdate: false };
     this._disposed = false;
     stats.instCreated++;
+    if (geometry && geometry._kind === "cylinder") {
+      stats.paxBodyMeshes.push(this);
+    }
   }
-  setMatrixAt() {}
-  setColorAt() {}
+  setMatrixAt(idx) {
+    assert(idx >= 0 && idx < this._capacity, `InstancedMesh.setMatrixAt OOB: ${idx} >= ${this._capacity}`);
+  }
+  setColorAt(idx) {
+    assert(idx >= 0 && idx < this._capacity, `InstancedMesh.setColorAt OOB: ${idx} >= ${this._capacity}`);
+  }
   computeBoundingSphere() {}
   dispose() { if (!this._disposed) { this._disposed = true; stats.instDisposed++; } }
 }
@@ -1567,12 +1628,18 @@ class Camera extends Object3D {
   constructor() { super(); this.fov = 40; this.aspect = 1.3; this.top = 50; this.zoom = 1; }
   updateProjectionMatrix() {}
 }
+class PerspectiveCamera extends Camera {
+  constructor() { super(); this.isPerspectiveCamera = true; this.isOrthographicCamera = false; }
+}
+class OrthographicCamera extends Camera {
+  constructor() { super(); this.isPerspectiveCamera = false; this.isOrthographicCamera = true; }
+}
 
 global.THREE = {
   Color, Vector2: Vec3, Vector3: Vec3, Object3D, Group: Object3D, Scene,
   HemisphereLight: Object3D, DirectionalLight: Object3D,
-  PerspectiveCamera: Camera, OrthographicCamera: Camera,
-  BoxGeometry: Geometry, ConeGeometry: Geometry, CylinderGeometry: Geometry, SphereGeometry: Geometry,
+  PerspectiveCamera, OrthographicCamera,
+  BoxGeometry: Geometry, ConeGeometry: Geometry, CylinderGeometry, SphereGeometry,
   MeshBasicMaterial: Material, MeshStandardMaterial: Material, SpriteMaterial: Material,
   CanvasTexture, Mesh, Sprite, InstancedMesh,
   Raycaster: class { setFromCamera() {} intersectObjects() { return []; } },
@@ -1584,7 +1651,7 @@ global.THREE = {
     }
     setPixelRatio() {}
     setSize() {}
-    render() { stats.renderCalls++; }
+    render(_sc, cam) { stats.renderCalls++; stats.lastRenderedCam = cam; }
     dispose() {}
   },
   SRGBColorSpace: "srgb",
@@ -1592,7 +1659,7 @@ global.THREE = {
   MathUtils: { degToRad: (d) => (d * Math.PI) / 180 },
 };
 global.OrbitControls = class {
-  constructor(obj) { this.object = obj; this.target = new Vec3(); this.mouseButtons = {}; }
+  constructor(obj) { this.object = obj; this.target = new Vec3(); this.mouseButtons = {}; stats.controlsRef = this; }
   addEventListener() {}
   update() {}
   dispose() {}
@@ -1623,17 +1690,37 @@ const listenersAfterInit = activeWindowListeners;
 const createdBeforeReload1 = { ...stats };
 
 // 2) Hot-reload single payload with rejected rows; verify viewMode/morph/projection preserved & old resources disposed
+assert.strictEqual(stats.lastRenderedCam.isPerspectiveCamera, true, "starts in perspective camera");
+// Flip isOrtho on a same-bounds reload with preserveCameraPose: true -> activeCam & controls.object must switch to orthoCam
+viewer.loadPayload(fixture.singleClean, { preserveCameraPose: true, isOrtho: true });
+assert.strictEqual(viewer.getState().isOrtho, true, "same-bounds reload flipped state.isOrtho to true");
+assert.strictEqual(stats.lastRenderedCam.isOrthographicCamera, true, "activeCam switched to orthoCam on same-bounds reload");
+assert.strictEqual(stats.controlsRef.object.isOrthographicCamera, true, "controls.object switched to orthoCam on same-bounds reload");
+
+// Subsequent loadPayload WITHOUT options.isOrtho must preserve state.isOrtho === true automatically
+viewer.loadPayload(fixture.singlePlainUnbanded);
+assert.strictEqual(viewer.getState().isOrtho, true, "isOrtho preserved automatically when opts.isOrtho omitted");
+assert.strictEqual(stats.lastRenderedCam.isOrthographicCamera, true, "activeCam stays orthoCam when opts.isOrtho omitted");
+
+// Banking-mode fallback inference when meta.banking_mode is absent
+assert.strictEqual(elementsById.get("meta-banking").textContent, "unbanded", "fallback infers unbanded for 1 non-express bank");
+viewer.loadPayload(fixture.singlePlainExpressMulti);
+assert.strictEqual(elementsById.get("meta-banking").textContent, "express (2 banks)", "fallback infers express (2 banks)");
+viewer.loadPayload(fixture.singlePlainExpressOne);
+assert.strictEqual(elementsById.get("meta-banking").textContent, "express (1 bank)", "fallback infers express (1 bank)");
+
+const createdBeforeDashReload = { ...stats };
 viewer.setViewMode("dashboard");
 elementsById.get("btn-morph").click(); // flips targetMorph from 1.0 -> 0.0 on 6-car building
 assert.strictEqual(viewer.getState().targetMorph, 0.0, "morph toggled to flat wall");
-viewer.loadPayload(fixture.singleRejected, { isOrtho: true });
+viewer.loadPayload(fixture.singleRejected);
 assert.strictEqual(viewer.getState().viewMode, "dashboard", "viewMode preserved across loadPayload");
 assert.strictEqual(viewer.getState().targetMorph, 0.0, "morph state preserved when new payload supports morph");
-assert.strictEqual(viewer.getState().isOrtho, true, "camera projection preserved");
-assert.strictEqual(stats.geoDisposed, createdBeforeReload1.geoCreated, "all previous geometries disposed");
-assert.strictEqual(stats.matDisposed, createdBeforeReload1.matCreated, "all previous materials disposed");
-assert.strictEqual(stats.texDisposed, createdBeforeReload1.texCreated, "all previous textures disposed");
-assert.strictEqual(stats.instDisposed, createdBeforeReload1.instCreated, "all previous InstancedMeshes disposed");
+assert.strictEqual(viewer.getState().isOrtho, true, "camera projection preserved across dashboard reload");
+assert.strictEqual(stats.geoDisposed, createdBeforeDashReload.geoCreated, "all previous geometries disposed");
+assert.strictEqual(stats.matDisposed, createdBeforeDashReload.matCreated, "all previous materials disposed");
+assert.strictEqual(stats.texDisposed, createdBeforeDashReload.texCreated, "all previous textures disposed");
+assert.strictEqual(stats.instDisposed, createdBeforeDashReload.instCreated, "all previous InstancedMeshes disposed");
 assert.strictEqual(activeWindowListeners, listenersAfterInit, "no leaked window listeners on reload");
 assert(!elementsById.get("meta-rejected-pill").classList.contains("collapsed"), "rejected pill shown when > 0");
 assert.strictEqual(elementsById.get("meta-rejected").textContent, "2 rows");
@@ -1645,6 +1732,8 @@ viewer.setViewMode("split");
 const createdBeforeCmp = { ...stats };
 viewer.loadPayload(fixture.multiCmp);
 assert.strictEqual(viewer.getState().mode, "comparison");
+assert.strictEqual(viewer.getState().isOrtho, true, "ortho projection preserved into comparison mode");
+assert.strictEqual(stats.lastRenderedCam.isOrthographicCamera, true, "comparison renders with orthoCam");
 assert.strictEqual(viewer.getState().targetMorph, 1.0, "morph resets cleanly when new 4-car payload cannot morph");
 assert.strictEqual(stats.geoDisposed, createdBeforeCmp.geoCreated, "single scene disposed when switching to comparison");
 assert.strictEqual(stats.texDisposed, createdBeforeCmp.texCreated, "single textures disposed");
@@ -1660,6 +1749,17 @@ assert(elementsById.get("meta-fairness").textContent.includes("λ=0.25"));
 assert.strictEqual(elementsById.get("meta-banking").textContent, "unbanded");
 assert.strictEqual(elementsById.get("meta-dwell").textContent, "1/1/1t");
 
+const cmpListenerBaseline = {
+  selA: countListeners(selA),
+  selB: countListeners(selB),
+  btnSwap: countListeners(btnSwap),
+  tsA: countListeners(elementsById.get("cmp-ts-a-canvas")),
+  tsB: countListeners(elementsById.get("cmp-ts-b-canvas")),
+  hist: countListeners(elementsById.get("cmp-hist-canvas")),
+  trend: countListeners(elementsById.get("cmp-trend-canvas")),
+};
+assert(cmpListenerBaseline.selA >= 1 && cmpListenerBaseline.selB >= 1 && cmpListenerBaseline.btnSwap >= 1);
+
 // Change Run B to run #2 via DOM <select> change event & verify disposal + topbar update
 const createdBeforePair = { ...stats };
 selB.value = fixture.multiCmp.runs[2].id;
@@ -1673,16 +1773,40 @@ assert.strictEqual(stats.geoDisposed, createdBeforePair.geoCreated, "previous pa
 assert.strictEqual(stats.texDisposed, createdBeforePair.texCreated, "previous pair textures disposed");
 assert(elementsById.get("meta-fairness").textContent.includes("λ=2"), "fairness pill updates on pair switch");
 
-// Direct setComparisonPair + Swap A <-> B button
-const pairRes = viewer.setComparisonPair(fixture.multiCmp.runs[1].id, fixture.multiCmp.runs[2].id);
+// Change Run A to run #1 via DOM <select> change event
+selA.value = fixture.multiCmp.runs[1].id;
+selA.dispatchEvent({ type: "change" });
+assert.deepStrictEqual(
+  viewer.getState().activePair,
+  [fixture.multiCmp.runs[1].id, fixture.multiCmp.runs[2].id],
+  "Run A dropdown change updates activePair"
+);
+assert(elementsById.get("meta-fairness").textContent.includes("λ=0.25"), "Run A fairness updates on #select-run-a change");
+
+// Direct setComparisonPair flipping isOrtho true -> false on same-bounds pair must reframe activeCam & controls.object
+const pairRes = viewer.setComparisonPair(fixture.multiCmp.runs[1].id, fixture.multiCmp.runs[2].id, { isOrtho: false });
 assert.strictEqual(pairRes.runIdA, fixture.multiCmp.runs[1].id);
 assert.strictEqual(pairRes.runIdB, fixture.multiCmp.runs[2].id);
-btnSwap.click();
+assert.strictEqual(viewer.getState().isOrtho, false, "setComparisonPair flipped isOrtho to false");
+assert.strictEqual(stats.lastRenderedCam.isPerspectiveCamera, true, "setComparisonPair switched activeCam to perspCam");
+assert.strictEqual(stats.controlsRef.object.isPerspectiveCamera, true, "setComparisonPair switched controls.object to perspCam");
+
+// Repeated swaps must NOT leak DOM mode listeners or analytics canvas listeners
+for (let s = 0; s < 3; s++) {
+  btnSwap.click();
+}
 assert.deepStrictEqual(
   viewer.getState().activePair,
   [fixture.multiCmp.runs[2].id, fixture.multiCmp.runs[1].id],
   "Swap button swaps Run A and Run B"
 );
+assert.strictEqual(countListeners(selA), cmpListenerBaseline.selA, "no leaked listeners on #select-run-a");
+assert.strictEqual(countListeners(selB), cmpListenerBaseline.selB, "no leaked listeners on #select-run-b");
+assert.strictEqual(countListeners(btnSwap), cmpListenerBaseline.btnSwap, "no leaked listeners on #btn-swap-runs");
+assert.strictEqual(countListeners(elementsById.get("cmp-ts-a-canvas")), cmpListenerBaseline.tsA, "no leaked listeners on cmp-ts-a-canvas");
+assert.strictEqual(countListeners(elementsById.get("cmp-ts-b-canvas")), cmpListenerBaseline.tsB, "no leaked listeners on cmp-ts-b-canvas");
+assert.strictEqual(countListeners(elementsById.get("cmp-hist-canvas")), cmpListenerBaseline.hist, "no leaked listeners on cmp-hist-canvas");
+assert.strictEqual(countListeners(elementsById.get("cmp-trend-canvas")), cmpListenerBaseline.trend, "no leaked listeners on cmp-trend-canvas");
 
 // 2-run comparison hides dropdowns, keeps static pills + swap button, and shows comparison rejected pill when > 0
 const twoRunCmp = {
@@ -1729,37 +1853,157 @@ assert.notStrictEqual(elementsById.get("kpi-avg-wait").textContent, "—");
 assert.notStrictEqual(elementsById.get("kpi-p95-wait").textContent, "—");
 assert.notStrictEqual(elementsById.get("kpi-max-wait").textContent, "0t");
 
-// 5) Perpetual Live Feed — Comparison Mode (30 paired frames, windowTicks=20)
+// Verify shifted time-space axis labels AND trajectory buffer shift (slot 0 reflects tick 15 floors, not tick 0)
+const tsCtx = elementsById.get("ts-canvas")._ctx2d;
+const tsTexts = tsCtx.texts.map((t) => t.text);
+assert(tsTexts.includes("t15"), `expected shifted window start t15 in ts-canvas, got ${JSON.stringify(tsTexts)}`);
+assert(tsTexts.includes("t35"), `expected shifted window end t35 in ts-canvas, got ${JSON.stringify(tsTexts)}`);
+const trajStrokes = tsCtx.strokes.filter((pts) => pts.length >= 20);
+assert.strictEqual(trajStrokes.length, 4, "all 4 elevator trajectories drawn across sliding window");
+const padT = 8;
+const ph = 280 - 8 - 18;
+const yDenom = 10 - 1;
+const drawnStartFloors = trajStrokes.map((pts) => Math.round(1 + (1 - (pts[0].y - padT) / ph) * yDenom));
+const expectedT15Floors = fixture.liveSingleFrames[15].snapshot.elevators.map((e) => e.floor);
+assert.deepStrictEqual(
+  drawnStartFloors,
+  expectedT15Floors,
+  `shifted time-space slot 0 floors must match tick 15 (${expectedT15Floors}), not tick 0`
+);
+
+// Verify live wait histogram actually renders non-empty bars and n=... sample count
+const histCtx = elementsById.get("hist-canvas")._ctx2d;
+const histTexts = histCtx.texts.map((t) => t.text);
+assert(!histTexts.includes("No boardings yet at this tick"), "live wait histogram must not show empty placeholder");
+assert(histTexts.some((t) => /^n=[1-9]\d*$/.test(t)), `live wait histogram missing n>0 count: ${JSON.stringify(histTexts)}`);
+assert(histCtx.rects.length > 0, "live wait histogram must draw non-empty bars");
+
+// Fixed-capacity paxCapacity overflow clamping during burst live arrivals (8 waiting > paxCapacity=3)
+stats.paxBodyMeshes.length = 0;
+viewer.resetLive(fixture.liveSingleInit, { windowTicks: 20, paxCapacity: 3 });
+const burstMesh = stats.paxBodyMeshes[stats.paxBodyMeshes.length - 1];
+assert.strictEqual(burstMesh._capacity, 3, "paxBodyMesh allocated with requested paxCapacity=3");
+viewer.appendLiveTick(fixture.liveBurstFrame, { immediate: true });
+assert.strictEqual(viewer.getState().liveCounters.activeQueue, 8, "all 8 burst passengers tracked logically");
+assert.strictEqual(burstMesh.count, 3, "3D passenger InstancedMesh count clamped to fixed paxCapacity=3");
+
+// 5) Perpetual Live Feed — Comparison Mode (30 paired frames, windowTicks=20, mid-stream Swap A <-> B)
 const createdBeforeLiveCmp = { ...stats };
-viewer.resetLive(fixture.liveCmpInit, { windowTicks: 20 });
+stats.paxBodyMeshes.length = 0;
+viewer.resetLive(fixture.liveCmpInit, { windowTicks: 20, paxCapacity: 7 });
 assert.strictEqual(viewer.getState().mode, "comparison");
 assert.strictEqual(viewer.getState().liveMode, true);
 assert.strictEqual(stats.geoDisposed, createdBeforeLiveCmp.geoCreated, "single live scene disposed");
+assert.deepStrictEqual(
+  stats.paxBodyMeshes.map((m) => m._capacity),
+  [7, 7],
+  "live comparison passenger meshes use requested paxCapacity=7"
+);
 const liveCmpInstBefore = stats.instCreated;
 
-for (let i = 0; i < fixture.liveCmpFrames.length; i++) {
+// Stream ticks 0..14 before swapping
+for (let i = 0; i < 15; i++) {
   const f = fixture.liveCmpFrames[i];
-  // Exercise both { a, b } and { runs: [a, b] } frame formats
   const payload = i % 2 === 0 ? f : { runs: [f.a, f.b] };
   viewer.appendLiveTick(payload, { immediate: true });
 }
+assert.strictEqual(stats.instCreated, liveCmpInstBefore, "constant InstancedMeshes during live comparison");
+
+// Reject self-comparison in live mode
+assert.throws(
+  () => viewer.setComparisonPair("rr", "rr"),
+  /same live run/i,
+  "setComparisonPair(sameId, sameId) must throw in live mode"
+);
+
+// Click visible Swap A <-> B button mid-stream during Perpetual Live Feed Comparison Mode
+stats.paxBodyMeshes.length = 0;
+elementsById.get("btn-swap-runs").click();
+assert.strictEqual(viewer.getState().liveMode, true, "liveMode stays true after mid-stream Swap A <-> B");
+assert(!elementsById.get("perpetual-badge").classList.contains("collapsed"), "perpetual badge stays visible after swap");
+assert.deepStrictEqual(viewer.getState().activePair, ["nc", "rr"], "activePair swapped cleanly in live mode");
+assert.strictEqual(elementsById.get("meta-run-a").textContent, "nearest_car");
+assert.strictEqual(elementsById.get("meta-run-b").textContent, "round_robin");
+assert.deepStrictEqual(
+  stats.paxBodyMeshes.map((m) => m._capacity),
+  [7, 7],
+  "paxCapacity preserved across live comparison swap"
+);
+
+// Stream ticks 15..29 after swap across all 5 frame formats; frames must route by id/liveSlot (NOT positionally!)
+const liveCmpInstAfterSwap = stats.instCreated;
+for (let i = 15; i < fixture.liveCmpFrames.length; i++) {
+  const f = fixture.liveCmpFrames[i];
+  let payload;
+  if (i % 5 === 0) payload = f; // { a, b }
+  else if (i % 5 === 1) payload = { runs: [f.a, f.b] }; // positional array indexed by original liveSlot
+  else if (i % 5 === 2) payload = { runs: { a: f.a, b: f.b } }; // object with slot keys
+  else if (i % 5 === 3) payload = { runs: { rr: f.a, nc: f.b } }; // runs object keyed by run id
+  else payload = { rr: f.a, nc: f.b }; // top-level object keyed by run id
+  viewer.appendLiveTick(payload, { immediate: true });
+}
 const liveCmpState = viewer.getState();
+const expectedFinalA = fixture.liveCmpFrames[fixture.liveCmpFrames.length - 1].a.metrics;
+const expectedFinalB = fixture.liveCmpFrames[fixture.liveCmpFrames.length - 1].b.metrics;
 assert.strictEqual(liveCmpState.maxTick, 29);
 assert.strictEqual(liveCmpState.windowStartTick, 9, "comparison sliding window shifts cleanly (29 - 20 = 9)");
-assert.strictEqual(stats.instCreated, liveCmpInstBefore, "constant InstancedMeshes during live comparison");
+assert.strictEqual(stats.instCreated, liveCmpInstAfterSwap, "constant InstancedMeshes after live swap");
 assert(liveCmpState.liveCounters.a.totalDelivered > 0 && liveCmpState.liveCounters.b.totalDelivered > 0);
+// After swap: slot A holds original session B ("nc"), slot B holds original session A ("rr")
+assert.strictEqual(
+  liveCmpState.liveCounters.a.totalRequested,
+  expectedFinalB.total_requested,
+  "swapped Run A receives session B's requests"
+);
+assert.strictEqual(
+  liveCmpState.liveCounters.b.totalRequested,
+  expectedFinalA.total_requested,
+  "swapped Run B receives session A's requests"
+);
+assert.strictEqual(
+  liveCmpState.liveCounters.a.totalDelivered,
+  expectedFinalB.total_delivered,
+  "swapped Run A matches session B's delivered count"
+);
+assert.strictEqual(
+  liveCmpState.liveCounters.b.totalDelivered,
+  expectedFinalA.total_delivered,
+  "swapped Run B matches session A's delivered count"
+);
+assert.deepStrictEqual(
+  liveCmpState.rejectedCount,
+  { a: 0, b: 1 },
+  "post-swap rejected row from session A routes to Run B, not Run A"
+);
+assert.strictEqual(elementsById.get("meta-rejected").textContent, "A:0 · B:1");
 assert(elementsById.get("perpetual-counter-text").textContent.includes("Served "));
 assert.notStrictEqual(elementsById.get("cmp-kpi-avg-wait-a").textContent, "—");
 assert.notStrictEqual(elementsById.get("cmp-kpi-avg-wait-b").textContent, "—");
 assert.notStrictEqual(elementsById.get("cmp-kpi-p95-wait-a").textContent, "—");
 assert.notStrictEqual(elementsById.get("cmp-kpi-p95-wait-b").textContent, "—");
 
-// Final full disposal check
+// Verify comparison live sliding-window canvases and histogram render real data
+const cmpTsATexts = elementsById.get("cmp-ts-a-canvas")._ctx2d.texts.map((t) => t.text);
+const cmpTsBTexts = elementsById.get("cmp-ts-b-canvas")._ctx2d.texts.map((t) => t.text);
+assert(cmpTsATexts.includes("t9") && cmpTsATexts.includes("t29"), "cmp-ts-a-canvas shows shifted window t9..t29");
+assert(cmpTsBTexts.includes("t9") && cmpTsBTexts.includes("t29"), "cmp-ts-b-canvas shows shifted window t9..t29");
+const cmpHistCtx = elementsById.get("cmp-hist-canvas")._ctx2d;
+const cmpHistTexts = cmpHistCtx.texts.map((t) => t.text);
+assert(!cmpHistTexts.includes("No boardings yet in either run"), "live comparison histogram not empty");
+assert(cmpHistCtx.rects.length > 0, "live comparison histogram draws bars");
+
+// Final full disposal check (Three.js resources + DOM mode listeners)
+const cmpSwapBtnRef = elementsById.get("btn-swap-runs");
+const cmpSelARef = elementsById.get("select-run-a");
+const cmpSelBRef = elementsById.get("select-run-b");
 viewer.dispose();
 assert.strictEqual(stats.geoDisposed, stats.geoCreated, "100% geometries disposed after viewer.dispose()");
 assert.strictEqual(stats.matDisposed, stats.matCreated, "100% materials disposed after viewer.dispose()");
 assert.strictEqual(stats.texDisposed, stats.texCreated, "100% textures disposed after viewer.dispose()");
 assert.strictEqual(stats.instDisposed, stats.instCreated, "100% InstancedMeshes disposed after viewer.dispose()");
+assert.strictEqual(countListeners(cmpSwapBtnRef), 0, "btn-swap-runs listeners cleaned on dispose()");
+assert.strictEqual(countListeners(cmpSelARef), 0, "select-run-a listeners cleaned on dispose()");
+assert.strictEqual(countListeners(cmpSelBRef), 0, "select-run-b listeners cleaned on dispose()");
 
 console.log("OK");
 """
@@ -1778,4 +2022,326 @@ console.log("OK");
         check=False,
     )
     assert proc.returncode == 0, f"Node runtime harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "OK" in proc.stdout
+
+
+def test_viewer_js_direct_comparison_dom_boot() -> None:
+    """Direct comparison-mode DOM boot (pre-rendered multi-run HTML without prior single-mode load)."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed")
+
+    assets_dir = Path(__file__).resolve().parent.parent / "elevator_bus" / "viewer_assets"
+    reqs = [
+        Request(0, "p1", 1, 8),
+        Request(1, "p2", 1, 6),
+        Request(3, "p3", 8, 1),
+        Request(5, "p4", 5, 1),
+    ]
+    cmp_res = run_comparison(
+        reqs,
+        config=SimulationConfig(num_floors=10, num_elevators=4, capacity=4),
+        dispatchers=["round_robin", "fair_cost"],
+        fairness_weights=[0.5, 2.0],
+        fairness_exponent=1.5,
+        banking_modes=["unbanded"],
+    )
+    multi_cmp_payload = build_multi_comparison_viewer_payload(cmp_res, default_pair=(0, 1))
+
+    harness_js = r"""
+const fs = require("fs");
+const assert = require("assert");
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+
+const elementsById = new Map();
+function makeClassList(initial = "") {
+  const set = new Set(String(initial).split(/\s+/).filter(Boolean));
+  return {
+    add: (...cls) => cls.forEach((c) => set.add(c)),
+    remove: (...cls) => cls.forEach((c) => set.delete(c)),
+    toggle: (c, force) => {
+      if (force === undefined) {
+        if (set.has(c)) { set.delete(c); return false; }
+        set.add(c); return true;
+      }
+      if (force) set.add(c); else set.delete(c);
+      return Boolean(force);
+    },
+    contains: (c) => set.has(c),
+    toString: () => Array.from(set).join(" "),
+  };
+}
+function makeCtx2d() {
+  const noop = () => {};
+  return {
+    texts: [], rects: [],
+    save: noop, restore: noop, scale: noop,
+    clearRect() { this.texts = []; this.rects = []; },
+    beginPath: noop, closePath: noop, moveTo: noop, lineTo: noop,
+    arc: noop, fill: noop, stroke: noop, strokeRect: noop,
+    fillRect(x, y, w, h) { this.rects.push({ x, y, w, h }); },
+    fillText(text, x, y) { this.texts.push({ text: String(text), x, y }); },
+    roundRect: noop, setLineDash: noop,
+    measureText: (s) => ({ width: String(s).length * 8 }),
+  };
+}
+function countListeners(el) {
+  if (!el || !el.listeners) return 0;
+  let n = 0;
+  for (const s of el.listeners.values()) n += s.size;
+  return n;
+}
+function registerSubtree(node) {
+  if (!node || typeof node !== "object") return;
+  if (node._id) elementsById.set(node._id, node);
+  if (Array.isArray(node.children)) node.children.forEach(registerSubtree);
+}
+function unregisterSubtree(node) {
+  if (!node || typeof node !== "object") return;
+  if (node._id && elementsById.get(node._id) === node) elementsById.delete(node._id);
+  if (Array.isArray(node.children)) node.children.forEach(unregisterSubtree);
+}
+function makeElement(tag, id = null, cls = "") {
+  const el = {
+    tagName: String(tag).toUpperCase(), _id: null, classList: makeClassList(cls),
+    dataset: {}, style: {}, children: [], parentNode: null, _textContent: "",
+    title: "", value: "", min: "0", max: "0", step: "0.05", disabled: false,
+    clientWidth: 420, clientHeight: 280, width: 420, height: 280,
+    offsetParent: {}, offsetWidth: 160, offsetHeight: 30, listeners: new Map(), _ctx2d: null,
+    get id() { return this._id; },
+    set id(v) {
+      if (this._id && elementsById.get(this._id) === this) elementsById.delete(this._id);
+      this._id = v;
+      if (v) elementsById.set(v, this);
+    },
+    get className() { return this.classList.toString(); },
+    set className(v) { this.classList = makeClassList(v); },
+    get textContent() { return this._textContent; },
+    set textContent(v) {
+      this._textContent = String(v);
+      if (v === "") {
+        for (const ch of this.children) { unregisterSubtree(ch); ch.parentNode = null; }
+        this.children = [];
+      }
+    },
+    setAttribute(k, v) { if (k === "id") this.id = v; else if (k === "class") this.className = v; else this[k] = v; },
+    appendChild(child) {
+      if (child && child._isFragment) { for (const c of child.children) this.appendChild(c); return child; }
+      if (typeof child === "string") child = { tagName: "#TEXT", textContent: child, children: [] };
+      if (child) { child.parentNode = this; this.children.push(child); registerSubtree(child); }
+      return child;
+    },
+    append(...nodes) { for (const n of nodes) this.appendChild(n); },
+    addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, new Set()); this.listeners.get(t).add(fn); },
+    removeEventListener(t, fn) { if (this.listeners.has(t)) this.listeners.get(t).delete(fn); },
+    dispatchEvent(ev) { const s = this.listeners.get(ev.type); if (s) for (const fn of Array.from(s)) fn(ev); },
+    click() { this.dispatchEvent({ type: "click", stopPropagation() {} }); },
+    getContext() { if (!this._ctx2d) this._ctx2d = makeCtx2d(); return this._ctx2d; },
+    getBoundingClientRect() { return { left: 0, top: 0, width: this.clientWidth, height: this.clientHeight }; },
+    querySelector(sel) { return querySubtree(this, sel)[0] || null; },
+    querySelectorAll(sel) { return querySubtree(this, sel); },
+  };
+  if (id) el.id = id;
+  return el;
+}
+function querySubtree(root, sel) {
+  const out = [];
+  const walk = (n) => {
+    if (!n || typeof n !== "object") return;
+    if (sel === "#view-switcher .view-tab" && n.classList && n.classList.contains("view-tab")) out.push(n);
+    else if (sel === ".hud-card" && n.classList && n.classList.contains("hud-card")) out.push(n);
+    else if (sel === "#floor-rail .rail-title" && n.classList && n.classList.contains("rail-title")) out.push(n);
+    else if (sel === ".meta-pills" && n.classList && n.classList.contains("meta-pills")) out.push(n);
+    if (Array.isArray(n.children)) n.children.forEach(walk);
+  };
+  walk(root);
+  return out;
+}
+
+// Seed pre-rendered comparison-mode DOM matching render_multi_comparison_viewer_html()
+const docRoot = makeElement("div", "root");
+const appEl = makeElement("div", "app");
+appEl.dataset.viewMode = "split";
+appEl.dataset.viewerMode = "comparison";
+docRoot.appendChild(appEl);
+
+const topbar = makeElement("header", "topbar");
+const metaPills = makeElement("div", "meta-pills", "meta-pills");
+for (const [tag, id, cls] of [
+  ["span", "meta-run-a", ""], ["select", "select-run-a", "cmp-run-select collapsed"], ["span", "meta-run-a-done", "collapsed"],
+  ["button", "btn-swap-runs", "btn btn-sm btn-swap-runs"],
+  ["span", "meta-run-b", ""], ["select", "select-run-b", "cmp-run-select collapsed"], ["span", "meta-run-b-done", "collapsed"],
+  ["span", "meta-fairness-pill", "pill collapsed"], ["span", "meta-fairness", ""],
+  ["span", "meta-idle", ""], ["span", "meta-banking", ""], ["span", "meta-building", ""], ["span", "meta-dwell", ""],
+  ["span", "meta-rejected-pill", "pill collapsed"], ["span", "meta-rejected", ""],
+  ["span", "perpetual-badge", "pill collapsed"], ["span", "perpetual-counter-text", ""],
+]) metaPills.appendChild(makeElement(tag, id, cls));
+topbar.append(makeElement("span", "brand-mode-tag", "brand-tag brand-tag-cmp"), metaPills, makeElement("div", "bank-pills", "bank-pills"));
+const viewSwitcher = makeElement("div", "view-switcher");
+for (const m of ["3d", "split", "dashboard"]) {
+  const b = makeElement("button", `btn-view-${m}`, "view-tab");
+  b.dataset.viewMode = m;
+  viewSwitcher.appendChild(b);
+}
+topbar.appendChild(viewSwitcher);
+for (const id of ["btn-toggle-controls", "btn-dest-mode", "btn-morph", "btn-toggle-ortho", "btn-cutaway"]) {
+  topbar.appendChild(makeElement("button", id, "btn"));
+}
+appEl.appendChild(topbar);
+
+const rail = makeElement("aside", "floor-rail");
+rail.append(makeElement("div", null, "rail-title"), makeElement("canvas", "floor-heat-canvas"), makeElement("div", "floor-hover-tip"));
+appEl.appendChild(rail);
+
+const stage = makeElement("main", "stage");
+stage.append(
+  makeElement("div", "viewport"), makeElement("div", "webgl-fallback", "collapsed"),
+  makeElement("div", "selected-car-pill"), makeElement("span", "selected-car-text"),
+  makeElement("span", "selected-car-stops", "collapsed"),
+  makeElement("button", "btn-follow-car"), makeElement("button", "btn-clear-car")
+);
+appEl.appendChild(stage);
+
+const sidebar = makeElement("aside", "hud-sidebar");
+const card1 = makeElement("section", null, "hud-card");
+card1.append(makeElement("button", "btn-add-pin"), makeElement("div", "preset-pins"), makeElement("div", "custom-pins", "collapsed"));
+const card2 = makeElement("section", null, "hud-card");
+card2.append(makeElement("div", "cmp-sidebar-runs"));
+const card3 = makeElement("section", null, "hud-card");
+card3.append(makeElement("button", "btn-toggle-legend"), makeElement("div", "legend-body"));
+sidebar.append(card1, card2, card3, makeElement("div", "stage-hint"));
+appEl.appendChild(sidebar);
+
+const ws = makeElement("section", "analytics-workspace");
+const cmpKpiStrip = makeElement("section", "cmp-kpi-strip");
+for (const m of ["avg-wait", "p95-wait", "max-wait", "avg-total", "done", "missed", "idle"]) {
+  for (const s of ["a", "b", "d"]) cmpKpiStrip.appendChild(makeElement("span", `cmp-kpi-${m}-${s}`));
+}
+ws.appendChild(cmpKpiStrip);
+for (const id of [
+  "cmp-matrix-a-title", "cmp-matrix-a-status", "cmp-matrix-a-canvas",
+  "cmp-matrix-b-title", "cmp-matrix-b-status", "cmp-matrix-b-canvas",
+  "cmp-ts-a-label", "cmp-ts-a-status", "cmp-ts-a-canvas",
+  "cmp-ts-b-label", "cmp-ts-b-status", "cmp-ts-b-canvas",
+  "cmp-ts-sub", "cmp-hist-canvas", "cmp-trend-canvas",
+  "tab-wait", "tab-total", "cmp-worst-body-a", "cmp-worst-body-b",
+]) ws.appendChild(makeElement(id.includes("canvas") ? "canvas" : "div", id));
+appEl.appendChild(ws);
+
+const footer = makeElement("footer", "hud-playback");
+for (const id of [
+  "btn-step-back", "btn-play", "btn-step-fwd", "scrubber", "tick-readout",
+  "speed-select", "count-waiting", "count-onboard", "count-delivered", "fps-chip",
+]) footer.appendChild(makeElement("div", id));
+appEl.appendChild(footer);
+docRoot.append(makeElement("div", "analytics-hover-tip"), makeElement("div", "pax-hover-tip"));
+
+const dataScript = makeElement("script", "elevator-bus-data");
+dataScript.textContent = JSON.stringify(payload);
+docRoot.appendChild(dataScript);
+
+global.document = {
+  readyState: "complete",
+  getElementById: (id) => elementsById.get(id) || null,
+  querySelector: (sel) => querySubtree(docRoot, sel)[0] || null,
+  querySelectorAll: (sel) => querySubtree(docRoot, sel),
+  createElement: (tag) => makeElement(tag),
+  createTextNode: (txt) => ({ tagName: "#TEXT", textContent: String(txt), children: [] }),
+  createDocumentFragment: () => ({ _isFragment: true, children: [], appendChild(c) { this.children.push(c); return c; } }),
+  addEventListener: () => {},
+};
+global.window = { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} };
+
+const stats = { geoCreated: 0, geoDisposed: 0, matCreated: 0, matDisposed: 0, texCreated: 0, texDisposed: 0, instCreated: 0, instDisposed: 0 };
+class Vec3 {
+  constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+  set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+  copy(v) { this.x = v.x; this.y = v.y; this.z = v.z; return this; }
+  clone() { return new Vec3(this.x, this.y, this.z); }
+  normalize() { const l = Math.hypot(this.x, this.y, this.z) || 1; this.x /= l; this.y /= l; this.z /= l; return this; }
+  addScaledVector(v, s) { this.x += v.x * s; this.y += v.y * s; this.z += v.z * s; return this; }
+  lerp() { return this; }
+  lerpVectors() { return this; }
+}
+class Color { constructor(v) { this._v = v || 0; } copy(c) { this._v = c._v; return this; } set(v) { this._v = v; return this; } setHex(h) { this._v = h; return this; } lerp() { return this; } getHexString() { return "38bdf8"; } }
+class Object3D {
+  constructor() { this.position = new Vec3(); this.rotation = new Vec3(); this.scale = new Vec3(1, 1, 1); this.matrix = {}; this.children = []; this.visible = true; }
+  add(...o) { this.children.push(...o); }
+  remove(o) { this.children = this.children.filter((c) => c !== o); }
+  clear() { this.children = []; }
+  updateMatrix() {}
+  traverse(fn) { fn(this); for (const c of this.children) if (c && c.traverse) c.traverse(fn); }
+}
+class Geometry { constructor() { this._disposed = false; stats.geoCreated++; } dispose() { if (!this._disposed) { this._disposed = true; stats.geoDisposed++; } } }
+class Material { constructor(o = {}) { Object.assign(this, o); this._disposed = false; stats.matCreated++; } dispose() { if (!this._disposed) { this._disposed = true; stats.matDisposed++; } } }
+class CanvasTexture { constructor() { this._disposed = false; stats.texCreated++; } dispose() { if (!this._disposed) { this._disposed = true; stats.texDisposed++; } } }
+class Mesh extends Object3D { constructor(g, m) { super(); this.geometry = g; this.material = m; } }
+class Sprite extends Object3D { constructor(m) { super(); this.material = m; } }
+class InstancedMesh extends Mesh {
+  constructor(g, m, c) { super(g, m); this.isInstancedMesh = true; this.count = c; this.instanceMatrix = { needsUpdate: false }; this.instanceColor = { needsUpdate: false }; this._disposed = false; stats.instCreated++; }
+  setMatrixAt() {} setColorAt() {} computeBoundingSphere() {}
+  dispose() { if (!this._disposed) { this._disposed = true; stats.instDisposed++; } }
+}
+class Scene extends Object3D {}
+class Camera extends Object3D { constructor() { super(); this.fov = 40; this.aspect = 1.3; this.top = 50; this.zoom = 1; } updateProjectionMatrix() {} }
+global.THREE = {
+  Color, Vector2: Vec3, Vector3: Vec3, Object3D, Group: Object3D, Scene,
+  HemisphereLight: Object3D, DirectionalLight: Object3D,
+  PerspectiveCamera: Camera, OrthographicCamera: Camera,
+  BoxGeometry: Geometry, ConeGeometry: Geometry, CylinderGeometry: Geometry, SphereGeometry: Geometry,
+  MeshBasicMaterial: Material, MeshStandardMaterial: Material, SpriteMaterial: Material,
+  CanvasTexture, Mesh, Sprite, InstancedMesh,
+  Raycaster: class { setFromCamera() {} intersectObjects() { return []; } },
+  WebGLRenderer: class { constructor() { this.domElement = makeElement("canvas"); this.shadowMap = { enabled: true }; this.info = { render: { calls: 10 } }; } setPixelRatio() {} setSize() {} render() {} dispose() {} },
+  SRGBColorSpace: "srgb", MOUSE: { PAN: 0, DOLLY: 1, ROTATE: 2 }, MathUtils: { degToRad: (d) => (d * Math.PI) / 180 },
+};
+global.OrbitControls = class { constructor(obj) { this.object = obj; this.target = new Vec3(); this.mouseButtons = {}; } addEventListener() {} update() {} dispose() {} };
+
+eval(fs.readFileSync(process.argv[1], "utf8"));
+eval(fs.readFileSync(process.argv[2], "utf8"));
+
+const viewer = window.ElevatorBusViewer;
+assert.strictEqual(viewer.getState().mode, "comparison", "booted directly in comparison mode");
+assert.deepStrictEqual(viewer.getState().activePair, [payload.runs[0].id, payload.runs[1].id]);
+const selA = elementsById.get("select-run-a");
+const selB = elementsById.get("select-run-b");
+const btnSwap = elementsById.get("btn-swap-runs");
+assert(!selA.classList.contains("collapsed") && !selB.classList.contains("collapsed"));
+assert.strictEqual(selA.children.length, 3);
+assert.strictEqual(selB.children.length, 3);
+
+// Exercise Run A dropdown & Swap on direct-booted comparison DOM
+const baseSelAListeners = countListeners(selA);
+const baseSwapListeners = countListeners(btnSwap);
+selA.value = payload.runs[2].id;
+selA.dispatchEvent({ type: "change" });
+assert.deepStrictEqual(viewer.getState().activePair, [payload.runs[2].id, payload.runs[1].id]);
+btnSwap.click();
+assert.deepStrictEqual(viewer.getState().activePair, [payload.runs[1].id, payload.runs[2].id]);
+assert.strictEqual(countListeners(selA), baseSelAListeners, "no listener leaks after direct-boot comparison swaps");
+assert.strictEqual(countListeners(btnSwap), baseSwapListeners, "no swap button listener leaks");
+assert(elementsById.get("cmp-ts-a-canvas")._ctx2d.texts.length > 0, "cmp-ts-a-canvas rendered on direct boot");
+
+viewer.dispose();
+assert.strictEqual(stats.geoDisposed, stats.geoCreated);
+assert.strictEqual(stats.matDisposed, stats.matCreated);
+assert.strictEqual(stats.texDisposed, stats.texCreated);
+assert.strictEqual(stats.instDisposed, stats.instCreated);
+console.log("OK");
+"""
+
+    proc = subprocess.run(
+        [
+            node_bin,
+            "-e",
+            harness_js,
+            str(assets_dir / "analytics.js"),
+            str(assets_dir / "viewer.js"),
+        ],
+        input=json.dumps(multi_cmp_payload),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Direct comparison DOM boot failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "OK" in proc.stdout

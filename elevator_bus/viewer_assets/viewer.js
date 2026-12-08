@@ -1925,6 +1925,7 @@
       viewMode: initialMode, // "3d" | "split" | "dashboard"
       liveMode: false,
       liveWindowTicks: 300,
+      livePaxCapacity: undefined,
       liveTargetTick: 0,
       livePace: 4.0,
       rafActive: false,
@@ -4149,6 +4150,7 @@
       runLabels = nextLabels;
       runMetas = nextMetas;
       state.liveMode = isLive;
+      state.livePaxCapacity = isLive ? opts.paxCapacity : undefined;
 
       primaryRun = runs[0];
       maxTick = isComparison
@@ -4341,7 +4343,8 @@
       const canPreservePose =
         Boolean(opts.preserveCameraPose) &&
         prevModeComparison === isComparison &&
-        boundsApproximatelyEqual(prevCoreBounds, fullCoreBounds);
+        boundsApproximatelyEqual(prevCoreBounds, fullCoreBounds) &&
+        (activeCam === orthoCam) === state.isOrtho;
 
       if (renderer && state.viewMode !== "dashboard") {
         if (!canPreservePose) {
@@ -4457,6 +4460,10 @@
       const entryB = resolveCatalogEntry(runIdB);
       if (!entryA) throw new Error(`Unknown Run A selector: ${String(runIdA)}`);
       if (!entryB) throw new Error(`Unknown Run B selector: ${String(runIdB)}`);
+      const keepLive = Boolean(state.liveMode);
+      if (keepLive && entryA === entryB) {
+        throw new Error("Cannot compare the same live run against itself");
+      }
 
       activePairIds = [entryA.id, entryB.id];
       const runA = ensureCatalogRunPrepared(entryA);
@@ -4467,7 +4474,12 @@
         preserveTick: options.preserveTick !== false,
         preservePlaying: options.preservePlaying !== false,
         ...options,
-        isLive: false,
+        isLive: keepLive,
+        paxCapacity: keepLive
+          ? options.paxCapacity != null
+            ? options.paxCapacity
+            : state.livePaxCapacity
+          : options.paxCapacity,
         maxTick: Math.max(runA.maxTick, runB.maxTick),
       });
 
@@ -4509,6 +4521,8 @@
         const normB = normalizeSingleEntry(initPayload.runs[1], true);
         if (!initPayload.runs[0].id) normA.id = "a";
         if (!initPayload.runs[1].id) normB.id = "b";
+        normA.liveSlot = 0;
+        normB.liveSlot = 1;
 
         const liveRunA = EA.createLiveRunData(normA.event_log, normA.building_layout, normA.layout, {
           windowTicks,
@@ -4542,6 +4556,30 @@
       return getState();
     }
 
+    function resolveLiveComparisonFrame(frame, entry, fallbackSlot) {
+      const slot = entry && Number.isInteger(entry.liveSlot) ? entry.liveSlot : fallbackSlot;
+      const slotKey = slot === 0 ? "a" : slot === 1 ? "b" : null;
+      if (Array.isArray(frame.runs)) {
+        return slot >= 0 && slot < frame.runs.length ? frame.runs[slot] : null;
+      }
+      if (frame.runs && typeof frame.runs === "object") {
+        if (entry && entry.id && Object.prototype.hasOwnProperty.call(frame.runs, entry.id)) {
+          return frame.runs[entry.id];
+        }
+        if (slotKey && Object.prototype.hasOwnProperty.call(frame.runs, slotKey)) {
+          return frame.runs[slotKey];
+        }
+        return null;
+      }
+      if (entry && entry.id && Object.prototype.hasOwnProperty.call(frame, entry.id)) {
+        return frame[entry.id];
+      }
+      if (slotKey && Object.prototype.hasOwnProperty.call(frame, slotKey)) {
+        return frame[slotKey];
+      }
+      return null;
+    }
+
     function appendLiveTick(frame, options = {}) {
       if (!state.liveMode || runs.length === 0) {
         throw new Error("appendLiveTick requires an active live session (call resetLive first)");
@@ -4552,18 +4590,10 @@
 
       let hadNewRejected = false;
       if (isComparison && runs.length >= 2) {
-        let frameA = null;
-        let frameB = null;
-        if (Array.isArray(frame.runs) && frame.runs.length >= 2) {
-          frameA = frame.runs[0];
-          frameB = frame.runs[1];
-        } else if (frame.runs && typeof frame.runs === "object") {
-          frameA = frame.runs[activePairIds[0]] || frame.runs.a || null;
-          frameB = frame.runs[activePairIds[1]] || frame.runs.b || null;
-        } else {
-          frameA = frame.a || null;
-          frameB = frame.b || null;
-        }
+        const entryA = resolveCatalogEntry(activePairIds[0]);
+        const entryB = resolveCatalogEntry(activePairIds[1]);
+        const frameA = resolveLiveComparisonFrame(frame, entryA, 0);
+        const frameB = resolveLiveComparisonFrame(frame, entryB, 1);
         if (!frameA || !frameB) {
           throw new Error("Comparison appendLiveTick frame must provide { a, b } or { runs: [a, b] }");
         }
