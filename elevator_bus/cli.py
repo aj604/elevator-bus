@@ -496,7 +496,7 @@ def _run_single_cli(argv: Sequence[str]) -> int:
         rows = load_requests_csv(args.requests_csv)
     except OSError as exc:
         parser.error(f"cannot read {args.requests_csv}: {exc.strerror}")
-    except UnicodeDecodeError as exc:
+    except (UnicodeDecodeError, csv.Error) as exc:
         parser.error(f"cannot read {args.requests_csv}: {exc}")
 
     log = simulate(

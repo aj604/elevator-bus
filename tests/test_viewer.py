@@ -827,3 +827,53 @@ def test_viewer_destination_visibility_controls_and_offline_safety() -> None:
         urls = re.findall(r"https?://[^\s'\"<>)]+", html)
         non_xmlns = [u for u in urls if u != "http://www.w3.org/1999/xhtml"]
         assert non_xmlns == [], f"Unexpected external URLs in {label} viewer HTML: {non_xmlns}"
+
+
+def test_zero_passenger_and_mismatched_banking_comparison_viewer_html() -> None:
+    from elevator_bus import build_banking_served_floors
+
+    # 1. 0-valid-passenger single and comparison viewers (empty vs all-invalid with rejected rows).
+    empty_log = simulate([], num_floors=10, num_elevators=2)
+    all_invalid_log = simulate(
+        [(-1, "bad1", 1, 5), (0, "bad2", 3, 3)],
+        num_floors=10,
+        num_elevators=2,
+    )
+    assert len(empty_log.ticks) == 1 and empty_log.events == ()
+    assert len(all_invalid_log.ticks) == 1 and len(all_invalid_log.rejected) == 2
+
+    for zero_log in (empty_log, all_invalid_log):
+        single_html = render_viewer_html(zero_log)
+        payload = extract_viewer_payload(single_html)
+        assert payload["mode"] == "single"
+        assert payload["event_log"]["events"] == []
+        assert len(payload["event_log"]["ticks"]) == 1
+
+    zero_cmp_html = render_comparison_viewer_html(
+        empty_log, all_invalid_log, label_a="Empty", label_b="All Invalid"
+    )
+    zero_cmp_payload = extract_viewer_payload(zero_cmp_html)
+    assert zero_cmp_payload["mode"] == "comparison"
+    assert zero_cmp_payload["max_tick"] == 0
+    assert zero_cmp_payload["runs"][0]["event_log"]["events"] == []
+    assert len(zero_cmp_payload["runs"][1]["event_log"]["rejected"]) == 2
+
+    # 2. Mismatched-layout comparison viewer: Run A banded (balanced_bands) vs Run B unbanded.
+    banded_served = build_banking_served_floors(
+        "balanced_bands", num_floors=20, num_elevators=4, num_banks=2
+    )
+    assert banded_served is not None
+    reqs = [Request(0, "p1", 1, 6), Request(0, "p2", 1, 18), Request(3, "p3", 17, 1)]
+    log_banded = simulate(reqs, num_floors=20, num_elevators=4, served_floors=banded_served)
+    log_unbanded = simulate(reqs, num_floors=20, num_elevators=4, served_floors=None)
+
+    mismatch_html = render_comparison_viewer_html(
+        log_banded, log_unbanded, label_a="balanced_bands", label_b="unbanded"
+    )
+    mismatch_payload = extract_viewer_payload(mismatch_html)
+    assert mismatch_payload["mode"] == "comparison"
+    assert len(mismatch_payload["runs"][0]["building_layout"]["banks"]) == 2
+    assert all(b["is_express"] for b in mismatch_payload["runs"][0]["building_layout"]["banks"])
+    assert len(mismatch_payload["runs"][1]["building_layout"]["banks"]) == 1
+    assert not mismatch_payload["runs"][1]["building_layout"]["banks"][0]["is_express"]
+    assert not re.search(r"<script[^>]+src=", mismatch_html, re.IGNORECASE)

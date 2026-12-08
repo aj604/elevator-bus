@@ -5,11 +5,14 @@ from __future__ import annotations
 import csv
 import io
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from elevator_bus.models import DoorState, EventLog, EventType, RejectedRow
+
+REQUIRED_CSV_HEADERS: tuple[str, ...] = ("time", "id", "source", "dest")
 
 
 def load_requests_csv(path: str | Path) -> list[dict[str, Any]]:
@@ -19,6 +22,7 @@ def load_requests_csv(path: str | Path) -> list[dict[str, Any]]:
         reader = csv.DictReader(f)
         if reader.fieldnames is None:
             return rows
+        headers = [h.strip() for h in reader.fieldnames if h is not None]
         for raw in reader:
             cleaned = {
                 (k.strip() if k is not None else ""): (v.strip() if isinstance(v, str) else v)
@@ -27,6 +31,21 @@ def load_requests_csv(path: str | Path) -> list[dict[str, Any]]:
             if all(v in (None, "") for v in cleaned.values()):
                 continue
             rows.append(cleaned)
+
+    if not any(headers) and not rows:
+        return rows
+
+    missing = [col for col in REQUIRED_CSV_HEADERS if col not in headers]
+    if missing:
+        diagnostic: dict[str, Any] = {
+            col: "" for col in REQUIRED_CSV_HEADERS if col in headers
+        }
+        diagnostic["_csv_header_error"] = (
+            f"CSV missing required header(s): {', '.join(missing)} "
+            f"(required: {', '.join(REQUIRED_CSV_HEADERS)}; found: {', '.join(headers)})"
+        )
+        diagnostic["_csv_headers"] = list(headers)
+        return [diagnostic, *rows]
     return rows
 
 
@@ -180,11 +199,22 @@ def compute_summary(event_log: EventLog) -> SummaryStats:
         for i in range(num_elevators)
     )
 
+    normalized_rejected = tuple(
+        RejectedRow(
+            raw=r.raw.get("_csv_headers", r.raw),
+            reason=str(r.raw["_csv_header_error"]),
+            row_index=None,
+        )
+        if isinstance(r.raw, Mapping) and "_csv_header_error" in r.raw
+        else r
+        for r in event_log.rejected
+    )
+
     return SummaryStats(
         dispatcher_name=event_log.dispatcher_name,
         idle_policy_name=event_log.idle_policy_name,
         total_passengers=len(totals),
-        rejected=event_log.rejected,
+        rejected=normalized_rejected,
         total_ticks=num_ticks,
         missed_pickups=missed_pickups,
         wait_time=_summarize_values(waits),
@@ -222,7 +252,12 @@ def format_summary(stats: SummaryStats) -> str:
     if stats.rejected:
         lines.append("Rejected rows:")
         for row in stats.rejected:
-            prefix = f"row {row.row_index}" if row.row_index is not None else "row"
+            if row.row_index is not None:
+                prefix = f"row {row.row_index}"
+            elif row.reason.startswith("CSV missing required header"):
+                prefix = "header"
+            else:
+                prefix = "row"
             lines.append(f"  [{prefix}] {row.reason}: {row.raw}")
     return "\n".join(lines) + "\n"
 
