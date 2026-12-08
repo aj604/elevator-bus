@@ -1461,3 +1461,242 @@ if (runA.maxTick !== 2 || runB.maxTick !== 2) {
         check=False,
     )
     assert proc.returncode == 0, f"analytics.js live ingestion check failed: {proc.stderr}"
+
+
+def test_studio_favicon_returns_no_content(
+    studio_server: StudioHTTPServer,
+) -> None:
+    """Browser requests for /favicon.ico must return 204 rather than 404 console errors."""
+    status, _headers, body = _http_request(studio_server, "GET", "/favicon.ico")
+    assert status == 204
+    assert body == b""
+
+
+def test_studio_drawer_dynamic_bounds_and_compare_rejected_dedup() -> None:
+    """Regression tests for QA fixes: dynamic drawer bounds and compare rejected-row banner."""
+    assets_dir = Path(__file__).resolve().parent.parent / "elevator_bus" / "viewer_assets"
+    studio_css = (assets_dir / "studio.css").read_text(encoding="utf-8")
+    assert "top: var(--studio-drawer-top," in studio_css
+    assert "bottom: var(--studio-drawer-bottom," in studio_css
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("node executable not available")
+
+    script = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+const studioJsPath = process.argv[1];
+
+class ClassList {
+  constructor(initial = []) { this.set = new Set(initial); }
+  add(...names) { for (const n of names) this.set.add(n); }
+  remove(...names) { for (const n of names) this.set.delete(n); }
+  contains(n) { return this.set.has(n); }
+  toggle(n, force) {
+    if (force === undefined) {
+      if (this.set.has(n)) { this.set.delete(n); return false; }
+      this.set.add(n); return true;
+    }
+    if (force) this.set.add(n); else this.set.delete(n);
+    return Boolean(force);
+  }
+}
+
+const elements = new Map();
+function makeEl(id, { value = "", rect = null, classes = [] } = {}) {
+  const styleProps = new Map();
+  const listeners = new Map();
+  const el = {
+    id,
+    value,
+    textContent: "",
+    checked: false,
+    dataset: {},
+    classList: new ClassList(classes),
+    children: [],
+    style: {
+      setProperty(k, v) { styleProps.set(k, v); },
+      getPropertyValue(k) { return styleProps.get(k) || ""; },
+    },
+    attributes: new Map(),
+    setAttribute(k, v) { this.attributes.set(k, String(v)); },
+    getBoundingClientRect() { return rect || { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    async click() {
+      for (const fn of listeners.get("click") || []) await fn({ target: el });
+    },
+    appendChild(child) { this.children.push(child); return child; },
+    append(...children) { this.children.push(...children); },
+    remove() {},
+    _styleProps: styleProps,
+  };
+  if (id) elements.set(id, el);
+  return el;
+}
+
+const topbarRect = { top: 0, bottom: 101, left: 0, right: 1280, width: 1280, height: 101 };
+const footerRect = { top: 677, bottom: 720, left: 0, right: 1280, width: 1280, height: 43 };
+const drawer = makeEl("studio-drawer");
+makeEl("topbar", { rect: topbarRect });
+makeEl("hud-playback", { rect: footerRect });
+makeEl("btn-studio-toggle");
+makeEl("btn-studio-close");
+makeEl("btn-studio-run");
+makeEl("studio-status");
+makeEl("studio-cli-cmd");
+makeEl("studio-error-banner", { classes: ["collapsed"] });
+makeEl("studio-error-text");
+const rejBanner = makeEl("studio-rejected-banner", { classes: ["collapsed"] });
+const rejText = makeEl("studio-rejected-text");
+makeEl("studio-disp-a", { value: "round_robin" });
+makeEl("studio-disp-b", { value: "cost_based" });
+makeEl("studio-idle-a", { value: "stay" });
+makeEl("studio-idle-b", { value: "stay" });
+makeEl("studio-bank-a", { value: "unbanded" });
+makeEl("studio-bank-b", { value: "unbanded" });
+makeEl("studio-floors", { value: "12" });
+makeEl("studio-elevators", { value: "4" });
+makeEl("studio-capacity", { value: "8" });
+makeEl("studio-door-open", { value: "1" });
+makeEl("studio-transfer", { value: "1" });
+makeEl("studio-door-close", { value: "1" });
+makeEl("studio-workload", { value: "up_peak" });
+makeEl("studio-seed", { value: "0" });
+makeEl("studio-num-requests", { value: "10" });
+makeEl("studio-duration", { value: "50" });
+makeEl("studio-presets");
+
+let compareCallCount = 0;
+let resizeCallbacks = [];
+const observedEls = [];
+
+class FakeResizeObserver {
+  constructor(cb) { resizeCallbacks.push(cb); }
+  observe(el) { observedEls.push(el.id); }
+}
+
+const windowListeners = new Map();
+const sandbox = {
+  console,
+  Math,
+  Number,
+  String,
+  Array,
+  Object,
+  Boolean,
+  Promise,
+  JSON,
+  ResizeObserver: FakeResizeObserver,
+  fetch: async (path) => {
+    if (path === "/api/meta") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          dispatchers: ["round_robin", "cost_based"],
+          idle_policies: ["stay"],
+          banking_modes: ["unbanded"],
+          workload_regimes: ["up_peak"],
+          live_feed_modes: ["random"],
+          presets: [],
+        }),
+      };
+    }
+    if (path === "/api/compare") {
+      compareCallCount += 1;
+      const payload =
+        compareCallCount === 1
+          ? {
+              payload: { mode: "comparison", runs: [] },
+              cli_command: "python -m elevator_bus compare",
+              rejected_counts: { a: 1, b: 1 },
+              runs: [
+                { summary: { rejected: [{ reason: "dest floor 99 out of range 1..12" }] } },
+                { summary: { rejected: [{ reason: "dest floor 99 out of range 1..12" }] } },
+              ],
+            }
+          : {
+              payload: { mode: "comparison", runs: [] },
+              cli_command: "python -m elevator_bus compare",
+              rejected_counts: { a: 1, b: 3 },
+              runs: [
+                { summary: { rejected: [{ reason: "dest floor 99 out of range 1..12" }] } },
+                { summary: { rejected: [{ reason: "no elevator serves 2 -> 12" }] } },
+              ],
+            };
+      return { ok: true, status: 200, json: async () => payload };
+    }
+    throw new Error(`Unexpected fetch: ${path}`);
+  },
+  document: {
+    readyState: "complete",
+    getElementById: (id) => elements.get(id) || null,
+    querySelectorAll: () => [],
+    createElement: (tag) => makeEl(null),
+    addEventListener: () => {},
+  },
+  window: {
+    innerHeight: 720,
+    devicePixelRatio: 1,
+    setTimeout,
+    clearTimeout,
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+    ElevatorBusViewer: {
+      loadPayload() {},
+      resetLive() {},
+      getState() { return { playing: false, speed: 2 }; },
+    },
+  },
+};
+sandbox.globalThis = sandbox;
+
+vm.runInNewContext(fs.readFileSync(studioJsPath, "utf8"), sandbox);
+
+(async () => {
+  // Wait for initStudio async fetch("/api/meta")
+  await new Promise((r) => setTimeout(r, 30));
+
+  // 1) Dynamic drawer bounds track multi-row #topbar and #hud-playback
+  assert.strictEqual(drawer.style.getPropertyValue("--studio-drawer-top"), "107px");
+  assert.strictEqual(drawer.style.getPropertyValue("--studio-drawer-bottom"), "49px");
+  assert(observedEls.includes("topbar"), "ResizeObserver must observe #topbar");
+  assert(observedEls.includes("hud-playback"), "ResizeObserver must observe #hud-playback");
+
+  // Simulate #topbar shrinking to 73px and ResizeObserver firing
+  topbarRect.bottom = 73;
+  for (const cb of resizeCallbacks) cb();
+  assert.strictEqual(drawer.style.getPropertyValue("--studio-drawer-top"), "79px");
+
+  // 2) Equal rejected counts in Compare mode must NOT be double-counted
+  await elements.get("btn-studio-run").click();
+  assert(!rejBanner.classList.contains("collapsed"), "rejected banner must be visible");
+  assert.strictEqual(rejText.textContent, "1 row rejected (dest floor 99 out of range 1..12)");
+
+  // 3) Differing rejected counts across Run A vs Run B show per-run breakdown
+  await elements.get("btn-studio-run").click();
+  assert(!rejBanner.classList.contains("collapsed"), "rejected banner must stay visible");
+  assert.strictEqual(rejText.textContent, "Rejected rows (A: 1, B: 3) (dest floor 99 out of range 1..12)");
+
+  console.log("OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+
+    proc = subprocess.run(
+        [node_bin, "-e", script, str(assets_dir / "studio.js")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"studio.js regression check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "OK" in proc.stdout

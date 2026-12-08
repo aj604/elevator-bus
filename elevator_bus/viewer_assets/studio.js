@@ -51,17 +51,39 @@
     if (banner) banner.classList.add("collapsed");
   }
 
-  function showRejectedBanner(rejectedCount, sampleReason) {
+  function showRejectedBanner(rejectedCount, sampleReason, customText) {
     const banner = $("studio-rejected-banner");
     const text = $("studio-rejected-text");
     if (!banner || !text) return;
-    if (!rejectedCount) {
+    if (!rejectedCount && !customText) {
       banner.classList.add("collapsed");
       return;
     }
     const detail = sampleReason ? ` (${sampleReason})` : "";
-    text.textContent = `${rejectedCount} row${rejectedCount === 1 ? "" : "s"} rejected${detail}`;
+    if (customText) {
+      text.textContent = `${customText}${detail}`;
+    } else {
+      text.textContent = `${rejectedCount} row${rejectedCount === 1 ? "" : "s"} rejected${detail}`;
+    }
     banner.classList.remove("collapsed");
+  }
+
+  function showCompareRejectedBanner(resp) {
+    const counts = Object.values(resp.rejected_counts || {}).map((n) => Number(n) || 0);
+    const maxRej = counts.length ? Math.max(...counts) : 0;
+    if (maxRej <= 0) {
+      showRejectedBanner(0);
+      return;
+    }
+    const firstRej = (resp.runs || []).flatMap((r) => r.summary?.rejected || [])[0];
+    const allEqual = counts.every((n) => n === counts[0]);
+    if (allEqual) {
+      showRejectedBanner(counts[0], firstRej?.reason);
+      return;
+    }
+    const labels = ["A", "B"];
+    const parts = counts.map((n, idx) => `${labels[idx] || `Run ${idx + 1}`}: ${n}`);
+    showRejectedBanner(maxRej, firstRej?.reason, `Rejected rows (${parts.join(", ")})`);
   }
 
   function setCliCommand(cmd) {
@@ -230,10 +252,27 @@
     }
   }
 
+  function syncDrawerBounds() {
+    const drawer = $("studio-drawer");
+    if (!drawer) return;
+    const topbar = $("topbar");
+    const footer = $("hud-playback");
+    if (topbar) {
+      const topPx = Math.max(48, Math.ceil(topbar.getBoundingClientRect().bottom) + 6);
+      drawer.style.setProperty("--studio-drawer-top", `${topPx}px`);
+    }
+    if (footer) {
+      const footerTop = footer.getBoundingClientRect().top;
+      const bottomPx = Math.max(48, Math.ceil(window.innerHeight - footerTop) + 6);
+      drawer.style.setProperty("--studio-drawer-bottom", `${bottomPx}px`);
+    }
+  }
+
   function setDrawerOpen(open) {
     const drawer = $("studio-drawer");
     const btn = $("btn-studio-toggle");
     if (!drawer || !btn) return;
+    if (open) syncDrawerBounds();
     drawer.classList.toggle("studio-collapsed", !open);
     btn.classList.toggle("active", open);
     btn.setAttribute("aria-expanded", String(open));
@@ -380,6 +419,7 @@
       if (window.ElevatorBusViewer) {
         window.ElevatorBusViewer.resetLive(resp.payload, { autoplay: true });
       }
+      syncDrawerBounds();
       updateLiveCountersUi({ tick: 0, total_delivered: 0, active_waiting: 0, active_riding: 0 }, compare);
       setLiveBadge(true);
       setStatus("LIVE t=0", "live");
@@ -437,9 +477,8 @@
           window.ElevatorBusViewer.loadPayload(resp.payload, { autoplay: true });
         }
         setCliCommand(resp.cli_command);
-        const totalRej = Object.values(resp.rejected_counts || {}).reduce((acc, n) => acc + n, 0);
-        const firstRej = (resp.runs || []).flatMap((r) => r.summary?.rejected || [])[0];
-        showRejectedBanner(totalRej, firstRej?.reason);
+        showCompareRejectedBanner(resp);
+        syncDrawerBounds();
         setStatus("Compared");
       } else {
         const resp = await apiJson("/api/simulate", {
@@ -453,6 +492,7 @@
         setCliCommand(resp.cli_command);
         const rej = resp.rejected || [];
         showRejectedBanner(rej.length, rej[0]?.reason);
+        syncDrawerBounds();
         setStatus("Simulated");
       }
     } catch (err) {
@@ -778,6 +818,16 @@
     $("btn-studio-toggle")?.addEventListener("click", toggleDrawer);
     $("btn-studio-close")?.addEventListener("click", () => setDrawerOpen(false));
     $("btn-studio-error-dismiss")?.addEventListener("click", clearError);
+
+    window.addEventListener("resize", syncDrawerBounds);
+    if (typeof ResizeObserver === "function") {
+      const boundsObserver = new ResizeObserver(() => syncDrawerBounds());
+      const topbar = $("topbar");
+      const footer = $("hud-playback");
+      if (topbar) boundsObserver.observe(topbar);
+      if (footer) boundsObserver.observe(footer);
+    }
+    syncDrawerBounds();
 
     document.querySelectorAll(".studio-mode-tab").forEach((btn) => {
       btn.addEventListener("click", async () => {

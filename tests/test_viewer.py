@@ -2345,3 +2345,24 @@ console.log("OK");
     )
     assert proc.returncode == 0, f"Direct comparison DOM boot failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "OK" in proc.stdout
+
+
+def test_viewer_html_embeds_clamped_grid_css() -> None:
+    """Offline single & comparison viewers clamp row-2 grid height to prevent footer clipping."""
+    cfg = SimulationConfig(num_floors=6, num_elevators=2)
+    reqs = [Request(time=0, id="p1", source=1, dest=5)]
+    log_a = simulate(reqs, config=cfg, dispatcher="round_robin")
+    log_b = simulate(reqs, config=cfg, dispatcher="nearest_car")
+
+    single_html = render_viewer_html(log_a)
+    cmp_html = render_comparison_viewer_html(log_a, log_b, label_a="RR", label_b="NC")
+
+    for html in (single_html, cmp_html):
+        assert "grid-template-rows: auto minmax(0, 1fr) auto;" in html
+
+    css_path = Path(__file__).resolve().parent.parent / "elevator_bus" / "viewer_assets" / "viewer.css"
+    css = css_path.read_text(encoding="utf-8")
+    for selector in ("#floor-rail {", "#stage {", "#hud-sidebar {"):
+        start = css.index(selector)
+        block = css[start : css.index("}", start)]
+        assert "min-height: 0;" in block, f"{selector} must set min-height: 0 to prevent footer clipping"

@@ -1803,6 +1803,11 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/meta":
                 self._send_json(HTTPStatus.OK, build_meta_payload())
                 return
+            if path == "/favicon.ico":
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
             self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {path}")
         except Exception:  # pragma: no cover - defensive fallback
             self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "Internal server error")
