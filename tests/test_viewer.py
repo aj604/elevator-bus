@@ -1169,6 +1169,15 @@ def test_viewer_runtime_hot_reload_disposal_selector_live_streaming_and_topbar_i
             batch.append((-1, "bad_live_row", 1, 5))
         live_single_frames.append(sess_single.step(batch).to_dict())
 
+    live_single_extra_frames = []
+    for t in range(36, 42):
+        batch = []
+        if t % 3 == 0:
+            src = 1 if (t // 3) % 2 == 0 else 8
+            dst = 9 if src == 1 else 1
+            batch.append(Request(t, f"lp_{t}", src, dst))
+        live_single_extra_frames.append(sess_single.step(batch).to_dict())
+
     sess_a = SimulationSession(live_cfg, create_dispatcher("round_robin"), create_idle_policy("stay"))
     sess_b = SimulationSession(live_cfg, create_dispatcher("nearest_car"), create_idle_policy("stay"))
     live_cmp_init = {
@@ -1233,6 +1242,7 @@ def test_viewer_runtime_hot_reload_disposal_selector_live_streaming_and_topbar_i
         "multiCmp": multi_cmp_payload,
         "liveSingleInit": live_single_init,
         "liveSingleFrames": live_single_frames,
+        "liveSingleExtraFrames": live_single_extra_frames,
         "liveCmpInit": live_cmp_init,
         "liveCmpFrames": live_cmp_frames,
         "liveBurstFrame": live_burst_frame,
@@ -1877,6 +1887,74 @@ const histTexts = histCtx.texts.map((t) => t.text);
 assert(!histTexts.includes("No boardings yet at this tick"), "live wait histogram must not show empty placeholder");
 assert(histTexts.some((t) => /^n=[1-9]\d*$/.test(t)), `live wait histogram missing n>0 count: ${JSON.stringify(histTexts)}`);
 assert(histCtx.rects.length > 0, "live wait histogram must draw non-empty bars");
+
+// Finding 5 & 6: Paused backward scrub in live mode stays pinned across incoming frames,
+// renders historical per-tick KPIs while keeping the Perpetual badge on latest counters,
+// and clamps to windowStartTick (not maxTick) once evicted.
+const scrubberEl = elementsById.get("scrubber");
+const expectedT20 = fixture.liveSingleFrames[20].metrics;
+const expectedT36 = fixture.liveSingleExtraFrames[0].metrics;
+assert.notStrictEqual(
+  expectedT20.total_delivered,
+  expectedT36.total_delivered,
+  "fixture sanity: tick 20 and tick 36 must have distinct delivered counts"
+);
+scrubberEl.value = "20";
+scrubberEl.dispatchEvent({ type: "input" });
+assert.strictEqual(viewer.getState().playing, false, "scrubber input pauses live playback");
+assert.strictEqual(viewer.getState().currentTick, 20, "playhead moved to scrubbed tick 20");
+
+// Append ticks 36..40 (windowStartTick moves 16..20): playhead must stay pinned at 20!
+for (let k = 0; k < 5; k++) {
+  viewer.appendLiveTick(fixture.liveSingleExtraFrames[k], { immediate: k % 2 === 0 });
+  const st = viewer.getState();
+  assert.strictEqual(st.currentTick, 20, `paused playhead must stay pinned at 20 on frame ${36 + k}`);
+  assert.strictEqual(st.maxTick, 36 + k);
+}
+// Historical KPIs & footer counts reflect tick 20, NOT latest tick 40!
+const expectedT40 = fixture.liveSingleExtraFrames[4].metrics;
+assert.strictEqual(
+  elementsById.get("kpi-done").textContent,
+  String(expectedT20.total_delivered),
+  "timeline KPI done must reflect scrubbed tick 20, not latest tick 40"
+);
+assert.strictEqual(
+  elementsById.get("count-delivered").textContent,
+  String(expectedT20.total_delivered),
+  "3D footer delivered count must reflect scrubbed tick 20, not latest tick 40"
+);
+// Perpetual badge MUST stay on latest live counters (t40)!
+assert(
+  elementsById.get("perpetual-counter-text").textContent.includes("t40"),
+  "perpetual badge stays on latest tick t40 while scrubbed backward"
+);
+assert.strictEqual(
+  viewer.getState().liveCounters.totalDelivered,
+  expectedT40.total_delivered,
+  "liveCounters stays on latest tick 40"
+);
+// Append tick 41 (windowStartTick becomes 21 > 20, evicting tick 20): clamp to windowStartTick (21), NOT maxTick (41)!
+viewer.appendLiveTick(fixture.liveSingleExtraFrames[5], { immediate: true });
+assert.strictEqual(viewer.getState().windowStartTick, 21);
+assert.strictEqual(viewer.getState().maxTick, 41);
+assert.strictEqual(
+  viewer.getState().currentTick,
+  21,
+  "evicted paused playhead must clamp to windowStartTick (21), not jump to maxTick (41)"
+);
+// Also verify scrubbing back to tick 0 before any boarding keeps avgWait/p95Wait null (no future sample leak)
+const EA = window.ElevatorAnalytics;
+const liveRunDirect = EA.createLiveRunData(
+  fixture.liveSingleInit.event_log,
+  fixture.liveSingleInit.building_layout,
+  null,
+  { windowTicks: 40 }
+);
+for (let i = 0; i < 20; i++) EA.appendLiveTick(liveRunDirect, fixture.liveSingleFrames[i]);
+const snapT0 = EA.computeSnapshot(liveRunDirect, 0, { activeBank: -1 });
+assert.strictEqual(snapT0.doneTotal, fixture.liveSingleFrames[0].metrics.total_delivered);
+assert.strictEqual(snapT0.avgWait, fixture.liveSingleFrames[0].metrics.avg_wait);
+assert.strictEqual(snapT0.p95Wait, fixture.liveSingleFrames[0].metrics.p95_wait);
 
 // Fixed-capacity paxCapacity overflow clamping during burst live arrivals (8 waiting > paxCapacity=3)
 stats.paxBodyMeshes.length = 0;

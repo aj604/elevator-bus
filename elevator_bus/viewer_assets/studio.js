@@ -75,13 +75,45 @@
       showRejectedBanner(0);
       return;
     }
-    const firstRej = (resp.runs || []).flatMap((r) => r.summary?.rejected || [])[0];
-    const allEqual = counts.every((n) => n === counts[0]);
-    if (allEqual) {
+    const runs = Array.isArray(resp.runs) ? resp.runs : [];
+    const firstRej = runs.flatMap((r) => r.summary?.rejected || [])[0];
+    const allCountsEqual = counts.every((n) => n === counts[0]);
+    const sigs = runs.map((r) => {
+      const list = Array.isArray(r?.summary?.rejected) ? r.summary.rejected : [];
+      return JSON.stringify(
+        list.map((item) => [
+          item?.row_index ?? null,
+          item?.raw ?? null,
+          item?.reason ?? "",
+        ])
+      );
+    });
+    const allIdentical =
+      allCountsEqual &&
+      runs.length === counts.length &&
+      sigs.length > 0 &&
+      sigs.every((s) => s === sigs[0]);
+    if (allIdentical) {
       showRejectedBanner(counts[0], firstRej?.reason);
       return;
     }
     const labels = ["A", "B"];
+    if (allCountsEqual) {
+      const parts = counts.map((n, idx) => {
+        const lbl = labels[idx] || `Run ${idx + 1}`;
+        const sample = runs[idx]?.summary?.rejected?.[0];
+        const reason = sample?.reason || "";
+        const rowTag = sample?.row_index != null ? `row ${sample.row_index + 1}` : "";
+        const detail = reason
+          ? rowTag
+            ? `${rowTag}: ${reason}`
+            : reason
+          : rowTag;
+        return detail ? `${lbl}: ${n} (${detail})` : `${lbl}: ${n}`;
+      });
+      showRejectedBanner(maxRej, null, `Rejected rows (${parts.join("; ")})`);
+      return;
+    }
     const parts = counts.map((n, idx) => `${labels[idx] || `Run ${idx + 1}`}: ${n}`);
     showRejectedBanner(maxRej, firstRej?.reason, `Rejected rows (${parts.join(", ")})`);
   }

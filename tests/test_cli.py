@@ -654,3 +654,32 @@ def test_clean_room_stdlib_isolated_cli_and_viewer_smoke(tmp_path: Path) -> None
         ),
     )
     assert r5.returncode == 0, r5.stderr
+
+
+def test_delimiter_only_csv_header_emits_diagnostic(tmp_path: Path) -> None:
+    """A delimiter-only header row (e.g. ',,,\\n') must emit a missing-header diagnostic, not []."""
+    from elevator_bus import compute_summary, simulate
+    from elevator_bus.io import parse_requests_csv_text
+    from elevator_bus.studio import parse_requests_csv_text as studio_parse_csv
+
+    for body in (",,,\n", ",\n", " , , , \n"):
+        p = tmp_path / "delim_only.csv"
+        p.write_text(body, encoding="utf-8")
+        rows_file = load_requests_csv(p)
+        rows_text = parse_requests_csv_text(body)
+        rows_studio = studio_parse_csv(body)
+        assert len(rows_file) == 1
+        assert len(rows_text) == 1
+        assert len(rows_studio) == 1
+
+        log = simulate(rows_file, num_floors=10, num_elevators=2)
+        summary = compute_summary(log)
+        assert summary.total_passengers == 0
+        assert summary.rejected_count == 1
+        assert log.rejected[0].row_index is None
+        assert "CSV missing required header(s): time, id, source, dest" in log.rejected[0].reason
+
+    # Truly empty / whitespace-only inputs remain valid empty workloads.
+    for empty_body in ("", "   \n\n\t\n", "\ufeff   \n"):
+        assert parse_requests_csv_text(empty_body) == []
+        assert studio_parse_csv(empty_body) == []

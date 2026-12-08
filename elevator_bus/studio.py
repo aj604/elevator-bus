@@ -40,6 +40,7 @@ from elevator_bus.io import (
     SummaryStats,
     compute_summary,
     format_summary,
+    parse_requests_csv_text as _parse_requests_csv_text,
 )
 from elevator_bus.models import (
     Request,
@@ -490,14 +491,15 @@ def _parse_workload_spec(data: Mapping[str, Any]) -> _WorkloadSpec:
     if csv_raw is not None:
         if not isinstance(csv_raw, str):
             raise StudioValidationError("csv_text must be a string")
-        if csv_raw.strip():
-            return _WorkloadSpec(
-                csv_text=csv_raw,
-                workload=None,
-                seed=0,
-                num_requests=None,
-                duration=None,
-            )
+        if not csv_raw.strip():
+            raise StudioValidationError("csv_text must not be blank or whitespace-only")
+        return _WorkloadSpec(
+            csv_text=csv_raw,
+            workload=None,
+            seed=0,
+            num_requests=None,
+            duration=None,
+        )
 
     workload = _require_choice(data, "workload", list_workload_regimes(), default="up_peak")
     seed = _require_int(data, "seed", default=0, minimum=-2_147_483_648, maximum=2_147_483_647)
@@ -517,33 +519,39 @@ def _parse_workload_spec(data: Mapping[str, Any]) -> _WorkloadSpec:
     )
 
 
+_STUDIO_MAX_CSV_ROWS = 2000
+_STUDIO_MAX_CSV_TICK = 5000
+
+
 def parse_requests_csv_text(csv_text: str) -> list[Any]:
     """Parse raw CSV text (`time,id,source,dest`) matching `load_requests_csv` semantics."""
-    cleaned_text = csv_text.lstrip("\ufeff")
-    rows: list[dict[str, Any]] = []
-    reader = csv.DictReader(io.StringIO(cleaned_text, newline=""))
-    if reader.fieldnames is None:
-        return rows
-    headers = [h.strip() for h in reader.fieldnames if h is not None]
-    for raw in reader:
-        cleaned = {
-            (k.strip() if k is not None else ""): (v.strip() if isinstance(v, str) else v)
-            for k, v in raw.items()
-        }
-        if all(v in (None, "") for v in cleaned.values()):
-            continue
-        rows.append(cleaned)
+    return _parse_requests_csv_text(csv_text)
 
-    if not any(headers) and not rows:
-        return rows
 
-    missing = [col for col in REQUIRED_CSV_HEADERS if col not in headers]
-    if missing:
-        reason = (
-            f"CSV missing required header(s): {', '.join(missing)} "
-            f"(required: {', '.join(REQUIRED_CSV_HEADERS)}; found: {', '.join(headers)})"
+def _validate_studio_csv_rows(rows: list[Any]) -> list[Any]:
+    data_rows = [r for r in rows if not isinstance(r, _CsvHeaderDiagnostic)]
+    if len(data_rows) > _STUDIO_MAX_CSV_ROWS:
+        raise StudioValidationError(
+            f"CSV exceeds Studio limit of {_STUDIO_MAX_CSV_ROWS} rows (got {len(data_rows)})"
         )
-        return [_CsvHeaderDiagnostic(headers=headers, reason=reason), *rows]
+    for idx, row in enumerate(data_rows):
+        if not isinstance(row, Mapping):
+            continue
+        raw_time = row.get("time")
+        parsed_time: int | None = None
+        if isinstance(raw_time, str):
+            s = raw_time.strip()
+            if s:
+                try:
+                    parsed_time = int(s)
+                except ValueError:
+                    parsed_time = None
+        elif isinstance(raw_time, int) and not isinstance(raw_time, bool):
+            parsed_time = raw_time
+        if parsed_time is not None and parsed_time > _STUDIO_MAX_CSV_TICK:
+            raise StudioValidationError(
+                f"CSV row {idx + 1} has time={parsed_time}, exceeding Studio limit of {_STUDIO_MAX_CSV_TICK}"
+            )
     return rows
 
 
@@ -554,7 +562,11 @@ def _load_workload_requests(
     served_floors: tuple[frozenset[int], ...] | None = None,
 ) -> list[Any]:
     if spec.csv_text is not None:
-        return parse_requests_csv_text(spec.csv_text)
+        try:
+            rows = parse_requests_csv_text(spec.csv_text)
+        except csv.Error as exc:
+            raise StudioValidationError(f"Malformed CSV input: {exc}") from exc
+        return _validate_studio_csv_rows(rows)
 
     assert spec.workload is not None
     kwargs: dict[str, Any] = {
@@ -638,11 +650,14 @@ def _append_workload_cli_flags(cmd: list[str], spec: _WorkloadSpec) -> None:
         cmd.extend(["--duration", str(spec.duration)])
 
 
-def _build_single_cli_command(
+def _build_single_cli_args(
     building: _BuildingParams,
     run_spec: _RunSpec,
     workload_spec: _WorkloadSpec,
-) -> str:
+    *,
+    out_flag: str,
+    out_path: str,
+) -> list[str]:
     cmd = ["python", "-m", "elevator_bus"]
     _append_workload_cli_flags(cmd, workload_spec)
     _append_building_cli_flags(cmd, building)
@@ -658,8 +673,24 @@ def _build_single_cli_command(
         cmd.extend(["--banking-mode", run_spec.banking_mode])
         if building.num_banks is not None:
             cmd.extend(["--num-banks", str(building.num_banks)])
-    cmd.extend(["--viewer-out", "replay.html"])
-    return shlex.join(cmd)
+    cmd.extend([out_flag, out_path])
+    return cmd
+
+
+def _build_single_cli_command(
+    building: _BuildingParams,
+    run_spec: _RunSpec,
+    workload_spec: _WorkloadSpec,
+) -> str:
+    return shlex.join(
+        _build_single_cli_args(
+            building,
+            run_spec,
+            workload_spec,
+            out_flag="--viewer-out",
+            out_path="replay.html",
+        )
+    )
 
 
 def _build_compare_cli_command(
@@ -667,25 +698,9 @@ def _build_compare_cli_command(
     run_specs: Sequence[_RunSpec],
     workload_spec: _WorkloadSpec,
 ) -> str:
-    cmd = ["python", "-m", "elevator_bus", "compare"]
-    _append_workload_cli_flags(cmd, workload_spec)
-    _append_building_cli_flags(cmd, building)
-
     dispatchers = list(dict.fromkeys(r.dispatcher for r in run_specs))
-    cmd.extend(["--dispatchers", ",".join(dispatchers)])
-
     idles = list(dict.fromkeys(r.idle_policy for r in run_specs))
-    if len(idles) > 1:
-        cmd.extend(["--idle-policies", ",".join(idles)])
-    elif idles and idles[0] != StayIdlePolicy.name:
-        cmd.extend(["--idle-policy", idles[0]])
-
     bankings = list(dict.fromkeys(r.banking_mode for r in run_specs))
-    if any(b != "unbanded" for b in bankings):
-        cmd.extend(["--banking-modes", ",".join(bankings)])
-        if building.num_banks is not None:
-            cmd.extend(["--num-banks", str(building.num_banks)])
-
     fair_weights = list(
         dict.fromkeys(
             r.effective_fairness()[0]
@@ -693,18 +708,115 @@ def _build_compare_cli_command(
             if r.dispatcher == FairCostDispatcher.name and r.effective_fairness()[0] is not None
         )
     )
-    if fair_weights:
-        cmd.extend(["--fairness-weights", ",".join(f"{w:g}" for w in fair_weights)])
-    fair_exps = [
-        r.effective_fairness()[1]
-        for r in run_specs
-        if r.dispatcher == FairCostDispatcher.name and r.effective_fairness()[1] is not None
-    ]
-    if fair_exps and fair_exps[0] != FairCostDispatcher.DEFAULT_FAIRNESS_EXPONENT:
-        cmd.extend(["--fairness-exponent", f"{fair_exps[0]:g}"])
+    fair_exps = list(
+        dict.fromkeys(
+            r.effective_fairness()[1]
+            for r in run_specs
+            if r.dispatcher == FairCostDispatcher.name and r.effective_fairness()[1] is not None
+        )
+    )
 
-    cmd.extend(["--viewer-out", "compare.html"])
-    return shlex.join(cmd)
+    # Check whether the CLI `compare` cross-product reproduces this exact set of runs.
+    shared_exp = fair_exps[0] if len(fair_exps) == 1 else None
+    disp_axis: list[tuple[str, float | None, float | None]] = []
+    for d in dispatchers:
+        if d == FairCostDispatcher.name:
+            for w in fair_weights:
+                disp_axis.append((d, w, shared_exp))
+        else:
+            disp_axis.append((d, None, None))
+    expected_product = {
+        (d, idle, bank, fw, fe)
+        for bank in bankings
+        for idle in idles
+        for (d, fw, fe) in disp_axis
+    }
+    actual_keys = [
+        (
+            r.dispatcher,
+            r.idle_policy,
+            r.banking_mode,
+            r.effective_fairness()[0],
+            r.effective_fairness()[1],
+        )
+        for r in run_specs
+    ]
+    is_exact_compare = (
+        len(fair_exps) <= 1
+        and len(actual_keys) >= 2
+        and len(actual_keys) == len(set(actual_keys))
+        and set(actual_keys) == expected_product
+    )
+
+    if is_exact_compare:
+        cmd = ["python", "-m", "elevator_bus", "compare"]
+        _append_workload_cli_flags(cmd, workload_spec)
+        _append_building_cli_flags(cmd, building)
+        cmd.extend(["--dispatchers", ",".join(dispatchers)])
+
+        if len(idles) > 1:
+            cmd.extend(["--idle-policies", ",".join(idles)])
+        elif idles and idles[0] != StayIdlePolicy.name:
+            cmd.extend(["--idle-policy", idles[0]])
+
+        if any(b != "unbanded" for b in bankings):
+            cmd.extend(["--banking-modes", ",".join(bankings)])
+            if building.num_banks is not None:
+                cmd.extend(["--num-banks", str(building.num_banks)])
+
+        if fair_weights:
+            cmd.extend(["--fairness-weights", ",".join(f"{w:g}" for w in fair_weights)])
+        if shared_exp is not None and shared_exp != FairCostDispatcher.DEFAULT_FAIRNESS_EXPONENT:
+            cmd.extend(["--fairness-exponent", f"{shared_exp:g}"])
+
+        cmd.extend(["--viewer-out", "compare.html"])
+        return shlex.join(cmd)
+
+    # Non-Cartesian or per-run-exponent pairs cannot be expressed by a single `compare`
+    # cross-product; emit an exact multi-step CLI recipe that reproduces the runs verbatim.
+    if len(run_specs) == 2:
+        cmd_a = _build_single_cli_args(
+            building,
+            run_specs[0],
+            workload_spec,
+            out_flag="--event-log-out",
+            out_path="run_a.json",
+        )
+        cmd_b = _build_single_cli_args(
+            building,
+            run_specs[1],
+            workload_spec,
+            out_flag="--event-log-out",
+            out_path="run_b.json",
+        )
+        cmd_viewer = [
+            "python",
+            "-m",
+            "elevator_bus.viewer",
+            "run_a.json",
+            "run_b.json",
+            "--label-a",
+            run_specs[0].display_label(),
+            "--label-b",
+            run_specs[1].display_label(),
+            "-o",
+            "compare.html",
+        ]
+        return f"{shlex.join(cmd_a)} && {shlex.join(cmd_b)} && {shlex.join(cmd_viewer)}"
+
+    parts = [
+        shlex.join(
+            _build_single_cli_args(
+                building,
+                spec,
+                workload_spec,
+                out_flag="--event-log-out",
+                out_path=f"run_{idx + 1}.json",
+            )
+        )
+        for idx, spec in enumerate(run_specs)
+    ]
+    return " && ".join(parts)
 
 
 def _execute_single_run(
@@ -1733,6 +1845,59 @@ class StudioHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
 
+_LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback_host(host_header: str, expected_port: int) -> bool:
+    raw = host_header.strip()
+    if not raw or any(ch.isspace() or ch in "/?@#" for ch in raw):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(f"http://{raw}")
+        port = parsed.port
+    except ValueError:
+        return False
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    hostname = (parsed.hostname or "").lower()
+    if hostname not in _LOOPBACK_HOSTNAMES:
+        return False
+    if port is not None and port != expected_port:
+        return False
+    return True
+
+
+def _is_allowed_origin(origin_header: str, expected_port: int) -> bool:
+    raw = origin_header.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return False
+    if (
+        parsed.scheme.lower() != "http"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    hostname = (parsed.hostname or "").lower()
+    if hostname not in _LOOPBACK_HOSTNAMES:
+        return False
+    effective_port = 80 if port is None else port
+    return effective_port == expected_port
+
+
 class _StudioRequestHandler(BaseHTTPRequestHandler):
     server: StudioHTTPServer
 
@@ -1812,10 +1977,42 @@ class _StudioRequestHandler(BaseHTTPRequestHandler):
         except Exception:  # pragma: no cover - defensive fallback
             self._send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "Internal server error")
 
+    def _validate_post_security(self) -> bool:
+        expected_port = self.server.server_port
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1 or not _is_loopback_host(hosts[0], expected_port):
+            self._send_error_json(
+                HTTPStatus.FORBIDDEN,
+                "Forbidden Host header: Studio accepts loopback hosts only",
+            )
+            return False
+
+        origins = self.headers.get_all("Origin") or []
+        if origins:
+            if len(origins) != 1 or not _is_allowed_origin(origins[0], expected_port):
+                self._send_error_json(
+                    HTTPStatus.FORBIDDEN,
+                    "Forbidden Origin header: cross-origin POST requests are not allowed",
+                )
+                return False
+
+        ct_raw = self.headers.get("Content-Type", "")
+        media_type = ct_raw.split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            self._send_error_json(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type must be application/json",
+            )
+            return False
+
+        return True
+
     def do_POST(self) -> None:  # noqa: N802
         path = urllib.parse.urlsplit(self.path).path
         manager = self.server.session_manager
         try:
+            if not self._validate_post_security():
+                return
             if path not in (
                 "/api/simulate",
                 "/api/compare",

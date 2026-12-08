@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -632,6 +633,7 @@ class SimulationSession:
         *,
         max_history_ticks: int | None = None,
         rolling_window: int | None = None,
+        compute_metrics: bool = True,
     ) -> None:
         if max_history_ticks is not None and (
             not isinstance(max_history_ticks, int)
@@ -649,11 +651,14 @@ class SimulationSession:
             raise ValueError(
                 f"rolling_window must be an integer >= 1 or None, got {rolling_window!r}"
             )
+        if not isinstance(compute_metrics, bool):
+            raise ValueError(f"compute_metrics must be a bool, got {compute_metrics!r}")
 
         self._config = config
         self._dispatcher = dispatcher
         self._idle_policy = idle_policy
         self._max_history_ticks = max_history_ticks
+        self._compute_metrics = compute_metrics
 
         dispatcher.reset(config)
         idle_policy.reset(config)
@@ -700,6 +705,7 @@ class SimulationSession:
             metrics_maxlen = None
         self._metrics_maxlen = metrics_maxlen
         self._wait_samples: deque[int] = deque(maxlen=metrics_maxlen)
+        self._sorted_waits: list[int] = []
         self._total_samples: deque[int] = deque(maxlen=metrics_maxlen)
         self._wait_sum = 0
         self._total_sum = 0
@@ -750,8 +756,12 @@ class SimulationSession:
 
     def _record_wait(self, wait_ticks: int) -> None:
         if self._metrics_maxlen is not None and len(self._wait_samples) == self._metrics_maxlen:
-            self._wait_sum -= self._wait_samples[0]
+            evicted = self._wait_samples[0]
+            self._wait_sum -= evicted
+            idx = bisect.bisect_left(self._sorted_waits, evicted)
+            del self._sorted_waits[idx]
         self._wait_samples.append(wait_ticks)
+        bisect.insort(self._sorted_waits, wait_ticks)
         self._wait_sum += wait_ticks
         self._wait_stats_dirty = True
 
@@ -817,14 +827,19 @@ class SimulationSession:
 
         for ev in tick_events:
             if ev.event_type is EventType.REQUESTED:
-                self._active_request_ticks[ev.passenger_id] = ev.tick
+                if self._compute_metrics or self._seen_ids is None:
+                    self._active_request_ticks[ev.passenger_id] = ev.tick
                 self._total_requested += 1
             elif ev.event_type is EventType.BOARDED:
-                rt = self._active_request_ticks[ev.passenger_id]
-                self._record_wait(ev.tick - rt)
+                if self._compute_metrics:
+                    rt = self._active_request_ticks[ev.passenger_id]
+                    self._record_wait(ev.tick - rt)
             elif ev.event_type is EventType.ALIGHTED:
-                rt = self._active_request_ticks.pop(ev.passenger_id)
-                self._record_total(ev.tick - rt)
+                if self._compute_metrics:
+                    rt = self._active_request_ticks.pop(ev.passenger_id)
+                    self._record_total(ev.tick - rt)
+                elif self._seen_ids is None:
+                    self._active_request_ticks.pop(ev.passenger_id, None)
                 self._total_delivered += 1
                 if self._seen_ids is None:
                     _mark_seen(ev.passenger_id)
@@ -845,28 +860,32 @@ class SimulationSession:
         self._tick += 1
         ticks_elapsed = self._tick
 
-        self._cumulative_idle_car_ticks += sum(
-            1
-            for c in self._cars
-            if c.door_state in (DoorState.IDLE, DoorState.REPOSITIONING)
-        )
-        idle_share = self._cumulative_idle_car_ticks / (
-            ticks_elapsed * self._config.num_elevators
-        )
-        throughput_per_100_ticks = (self._total_delivered / ticks_elapsed) * 100.0
+        if self._compute_metrics:
+            self._cumulative_idle_car_ticks += sum(
+                1
+                for c in self._cars
+                if c.door_state in (DoorState.IDLE, DoorState.REPOSITIONING)
+            )
+            idle_share = self._cumulative_idle_car_ticks / (
+                ticks_elapsed * self._config.num_elevators
+            )
+            throughput_per_100_ticks = (self._total_delivered / ticks_elapsed) * 100.0
 
-        if self._wait_stats_dirty:
-            sorted_waits = sorted(self._wait_samples)
-            self._cached_avg_wait = self._wait_sum / len(sorted_waits)
-            self._cached_p95_wait = _percentile(sorted_waits, 95.0)
-            self._cached_max_wait = float(sorted_waits[-1])
-            self._wait_stats_dirty = False
+            if self._wait_stats_dirty:
+                self._cached_avg_wait = self._wait_sum / len(self._sorted_waits)
+                self._cached_p95_wait = _percentile(self._sorted_waits, 95.0)
+                self._cached_max_wait = float(self._sorted_waits[-1])
+                self._wait_stats_dirty = False
 
-        avg_total = (
-            self._total_sum / len(self._total_samples)
-            if self._total_samples
-            else None
-        )
+            avg_total = (
+                self._total_sum / len(self._total_samples)
+                if self._total_samples
+                else None
+            )
+        else:
+            idle_share = 0.0
+            throughput_per_100_ticks = 0.0
+            avg_total = None
 
         return TickStepResult(
             snapshot=snapshot,
@@ -945,7 +964,7 @@ def run_simulation(
     idle_policy: IdlePolicy,
 ) -> EventLog:
     """Run a deterministic discrete-time elevator simulation and return the EventLog."""
-    session = SimulationSession(config, dispatcher, idle_policy)
+    session = SimulationSession(config, dispatcher, idle_policy, compute_metrics=False)
     valid_requests, rejected_rows = _validate_requests(requests, config)
     requests_by_tick: dict[int, list[Request]] = defaultdict(list)
     for req in valid_requests:

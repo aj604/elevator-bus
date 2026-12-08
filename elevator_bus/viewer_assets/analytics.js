@@ -712,6 +712,7 @@ window.ElevatorAnalytics = (() => {
       liveWaitSamples: [],
       liveTotalSamples: [],
       liveMetrics: null,
+      liveMetricsByTick: new Array(cap).fill(null),
     };
 
     // Seed initial tick 0 from starting_floors or any initial ticks/events in eventLog
@@ -772,6 +773,10 @@ window.ElevatorAnalytics = (() => {
       run.phaseRuns.phaseStart[e].copyWithin(0, 1);
       run.phaseRuns.phaseLen[e].copyWithin(0, 1);
       run.phaseRuns.zeroDwellFlash[e].copyWithin(0, 1);
+    }
+    if (Array.isArray(run.liveMetricsByTick)) {
+      run.liveMetricsByTick.copyWithin(0, 1);
+      run.liveMetricsByTick[run.liveMetricsByTick.length - 1] = null;
     }
     run.tickOffset += 1;
   }
@@ -1110,6 +1115,9 @@ window.ElevatorAnalytics = (() => {
         throughput_per_100_ticks: (run._totalDelivered * 100) / elapsed,
       };
     }
+    if (Array.isArray(run.liveMetricsByTick)) {
+      run.liveMetricsByTick[slot] = run.liveMetrics;
+    }
 
     return run;
   }
@@ -1241,11 +1249,20 @@ window.ElevatorAnalytics = (() => {
       }
     }
 
+    const slotMetrics =
+      run.isLive && Array.isArray(run.liveMetricsByTick)
+        ? run.liveMetricsByTick[slot0] || run.liveMetrics
+        : run.liveMetrics;
+
     if (run.isLive && activeBank < 0) {
       waits.length = 0;
-      for (let i = 0; i < run.liveWaitSamples.length; i++) waits.push(run.liveWaitSamples[i]);
+      if (!slotMetrics || slotMetrics.avg_wait != null) {
+        for (let i = 0; i < run.liveWaitSamples.length; i++) waits.push(run.liveWaitSamples[i]);
+      }
       totals.length = 0;
-      for (let i = 0; i < run.liveTotalSamples.length; i++) totals.push(run.liveTotalSamples[i]);
+      if (!slotMetrics || slotMetrics.avg_total != null) {
+        for (let i = 0; i < run.liveTotalSamples.length; i++) totals.push(run.liveTotalSamples[i]);
+      }
     }
     waits.sort((a, b) => a - b);
     totals.sort((a, b) => a - b);
@@ -1287,8 +1304,8 @@ window.ElevatorAnalytics = (() => {
     let throughputPer100 = 0;
     let totalPaxOut = run.passengers.length;
 
-    if (run.isLive && run.liveMetrics && activeBank < 0) {
-      const lm = run.liveMetrics;
+    if (run.isLive && slotMetrics && activeBank < 0) {
+      const lm = slotMetrics;
       doneTotal = lm.total_delivered;
       globalDelivered = lm.total_delivered;
       scopedTotalPax = lm.total_requested;
@@ -1298,10 +1315,10 @@ window.ElevatorAnalytics = (() => {
       ridingTotal = lm.active_riding;
       globalRiding = lm.active_riding;
       missedTotal = lm.missed_pickups;
-      if (lm.avg_wait != null) avgWait = lm.avg_wait;
-      if (lm.p95_wait != null) p95Wait = lm.p95_wait;
+      avgWait = lm.avg_wait != null ? lm.avg_wait : null;
+      p95Wait = lm.p95_wait != null ? lm.p95_wait : null;
       if (lm.max_wait != null && lm.max_wait > maxWaitLive) maxWaitLive = lm.max_wait;
-      if (lm.avg_total != null) avgTotal = lm.avg_total;
+      avgTotal = lm.avg_total != null ? lm.avg_total : null;
       if (lm.idle_share != null) idlePct = lm.idle_share * 100;
       throughputPer100 = lm.throughput_per_100_ticks || 0;
     }

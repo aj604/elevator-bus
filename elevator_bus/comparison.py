@@ -555,9 +555,24 @@ def _paths_collide(a: Path, b: Path) -> bool:
     rb = b.resolve()
     return (
         ra == rb
-        or (ra.parent == rb.parent and ra.name.lower() == rb.name.lower())
+        or tuple(p.lower() for p in ra.parts) == tuple(p.lower() for p in rb.parts)
         or (ra.exists() and rb.exists() and ra.samefile(rb))
     )
+
+
+def _path_is_strict_ancestor(ancestor: Path, descendant: Path) -> bool:
+    """Return True if `ancestor` is a parent directory of `descendant`."""
+    ra = ancestor.resolve()
+    rb = descendant.resolve()
+    pa = tuple(p.lower() for p in ra.parts)
+    pb = tuple(p.lower() for p in rb.parts)
+    if len(pa) < len(pb) and pb[: len(pa)] == pa:
+        return True
+    if ra.exists():
+        for parent in rb.parents:
+            if parent.exists() and ra.samefile(parent):
+                return True
+    return False
 
 
 def _plan_comparison_outputs(
@@ -579,13 +594,21 @@ def _plan_comparison_outputs(
         raise ValueError(
             f"summary_path ({resolved_summary}) cannot match output_dir ({out_dir})"
         )
+    if _path_is_strict_ancestor(resolved_summary, out_dir):
+        raise ValueError(
+            f"summary_path ({resolved_summary}) cannot be an ancestor of output_dir ({out_dir})"
+        )
 
     used_lower: set[str] = set()
     event_log_paths: dict[str, Path] = {}
     for run in runs:
         slug = _make_unique_slug(run.label, used_lower)
         dest = out_dir / f"{slug}.json"
-        if _paths_collide(resolved_summary, dest):
+        if (
+            _paths_collide(resolved_summary, dest)
+            or _path_is_strict_ancestor(resolved_summary, dest)
+            or _path_is_strict_ancestor(dest, resolved_summary)
+        ):
             raise ValueError(
                 f"summary_path ({resolved_summary}) collides with event log output path ({dest})"
             )

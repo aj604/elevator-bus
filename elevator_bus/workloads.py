@@ -461,19 +461,26 @@ def generate_workload(regime: str, /, **kwargs: Any) -> list[Request]:
     return generator(**kwargs)
 
 
+MAX_LIVE_ARRIVAL_RATE: float = 1000.0
+
+
 def _validate_rate(name: str, value: Any) -> float:
     if (
         not isinstance(value, (int, float))
         or isinstance(value, bool)
         or not math.isfinite(value)
         or value < 0.0
+        or value > MAX_LIVE_ARRIVAL_RATE
     ):
-        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+        raise ValueError(
+            f"{name} must be a finite number in [0.0, {MAX_LIVE_ARRIVAL_RATE:g}], got {value!r}"
+        )
     return float(value)
 
 
 def _sample_poisson(rng: random.Random, lam: float) -> int:
     """Sample an exact Poisson(`lam`) variate using Knuth's step-scaled algorithm."""
+    lam = _validate_rate("lam", lam)
     if lam <= 0.0:
         return 0
     step = 30.0

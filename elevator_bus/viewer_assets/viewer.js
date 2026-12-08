@@ -4620,7 +4620,13 @@
 
       state.liveTargetTick = maxTick;
       const shouldSmooth = Boolean(state.rafActive && options.immediate !== true && state.playing);
-      if (!shouldSmooth || state.currentTick < windowStartTick) {
+      if (!state.playing) {
+        if (state.currentTick < windowStartTick) {
+          state.currentTick = windowStartTick;
+        } else if (state.currentTick > maxTick) {
+          state.currentTick = maxTick;
+        }
+      } else if (!shouldSmooth || state.currentTick < windowStartTick) {
         state.currentTick = maxTick;
       } else if (maxTick - state.currentTick > 2.0) {
         state.currentTick = maxTick - 1.0;
@@ -4711,6 +4717,16 @@
       }
     }
 
+    function liveMetricsForTick(run, tick) {
+      if (!run || !run.isLive) return null;
+      if (Array.isArray(run.liveMetricsByTick) && run.numTicks > 0) {
+        const offset = run.tickOffset || 0;
+        const slot = Math.max(0, Math.min(run.numTicks - 1, Math.floor(tick) - offset));
+        if (run.liveMetricsByTick[slot]) return run.liveMetricsByTick[slot];
+      }
+      return run.liveMetrics || null;
+    }
+
     function updateSceneAtTick(u, nowMs) {
       if (!buildings.length) return;
       const tGlobal = Math.max(windowStartTick, Math.min(maxTick, Math.floor(u)));
@@ -4790,8 +4806,8 @@
         const rA = results[0];
         const rB = results[1];
         if (state.liveMode) {
-          const lmA = runs[0].liveMetrics || {};
-          const lmB = runs[1].liveMetrics || {};
+          const lmA = liveMetricsForTick(runs[0], tGlobal) || {};
+          const lmB = liveMetricsForTick(runs[1], tGlobal) || {};
           if (countWaiting) {
             countWaiting.textContent = `${lmA.active_waiting ?? rA.waitingTotal} | ${lmB.active_waiting ?? rB.waitingTotal}`;
           }
@@ -4812,7 +4828,7 @@
       } else if (results.length >= 1) {
         const r0 = results[0];
         if (state.liveMode && primaryRun.liveMetrics) {
-          const lm = primaryRun.liveMetrics;
+          const lm = liveMetricsForTick(primaryRun, tGlobal) || primaryRun.liveMetrics;
           if (countWaiting) countWaiting.textContent = String(lm.active_waiting ?? r0.waitingTotal);
           if (countOnboard) countOnboard.textContent = String(lm.active_riding ?? r0.onboardTotal);
           if (countDelivered) countDelivered.textContent = String(lm.total_delivered ?? r0.deliveredTotal);
@@ -4832,7 +4848,7 @@
             const res = results[rIdx];
             const r = runs[rIdx];
             if (card && res) {
-              const lm = r.isLive ? r.liveMetrics : null;
+              const lm = r.isLive ? liveMetricsForTick(r, tGlobal) : null;
               card.waitSpan.textContent = `Wait ${lm ? lm.active_waiting : res.waitingTotal}`;
               card.rideSpan.textContent = `Ride ${lm ? lm.active_riding : res.onboardTotal}`;
               card.doneSpan.textContent = r.isLive

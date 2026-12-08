@@ -571,8 +571,8 @@ With additional time, the highest-leverage extensions to the model would be:
 
 ## Time Spent & Workflow Notes
 
-- **Total active hands-on human time:** **~4 to 4.5 hours**, worked across short 5–15 minute interactive sessions over Dec 3 and Dec 6–7, 2026:
-  - **Dec 3 (~15–20 min):** Initial assignment analysis, problem framing, and core invariants.
-  - **Dec 6 (~2.5–3 hrs across short check-ins):** Domain modelling, spec reconciliation (`SPEC.md`), issue decomposition, PR review feedback (`#1`, `#12`–`#21`), and interactive visual inspection of the 3D/2D viewer (`#22`, `#23`).
-  - **Dec 7 (~1–1.25 hrs across short check-ins):** Final viewer review/merge, scoping and reviewing the Launchpad/Studio, Perpetual Live Feed, Comparison Algorithm Selector, pre-submission hardening epic (`#25`), and final QA/documentation pass.
+- **Total active hands-on human time:** **~2.5 to 3 hours**, worked across Dec 3 and Dec 6–7, 2026:
+  - **Dec 3 (~10–15 min):** Initial assignment read-through, problem framing, and core invariants.
+  - **Dec 6 (~1.75–2 hrs):** Two focused ~30–40 min design/review blocks (domain modelling + `SPEC.md` reconciliation, and PR `#1` review + ticket breakdown) plus short ~5-min evening check-ins reviewing Phase 2 and inspecting the 3D/2D viewer (`#22`, `#23`).
+  - **Dec 7 (~30–40 min across short ~5-min check-ins):** Final viewer merges, scoping `#25`, kicking off the Launchpad/Perpetual Feed/hardening pass, and final review.
 - **Workflow transparency:** Implementation, invariant/mutation testing, and code-review iterations were accelerated using parallel AI coding and review agents directed through explicit architectural specifications (`SPEC.md`), cleanly defined strategy/log seams, and strict test criteria. All design trade-offs, domain modelling decisions, visual/UX evaluations, and final acceptance decisions were human-directed and verified.

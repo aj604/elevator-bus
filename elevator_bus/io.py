@@ -20,25 +20,24 @@ from elevator_bus.models import (
 REQUIRED_CSV_HEADERS: tuple[str, ...] = ("time", "id", "source", "dest")
 
 
-def load_requests_csv(path: str | Path) -> list[dict[str, Any]]:
-    """Read a CSV (`time,id,source,dest` with header) into raw row dicts for validation."""
+def parse_requests_csv_text(csv_text: str) -> list[dict[str, Any]]:
+    """Parse CSV text (`time,id,source,dest` with header) into raw row dicts for validation."""
+    cleaned_text = csv_text.lstrip("\ufeff")
+    if not cleaned_text.strip():
+        return []
     rows: list[dict[str, Any]] = []
-    with Path(path).open("r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
-        if reader.fieldnames is None:
-            return rows
-        headers = [h.strip() for h in reader.fieldnames if h is not None]
-        for raw in reader:
-            cleaned = {
-                (k.strip() if k is not None else ""): (v.strip() if isinstance(v, str) else v)
-                for k, v in raw.items()
-            }
-            if all(v in (None, "") for v in cleaned.values()):
-                continue
-            rows.append(cleaned)
-
-    if not any(headers) and not rows:
+    reader = csv.DictReader(io.StringIO(cleaned_text, newline=""))
+    if reader.fieldnames is None:
         return rows
+    headers = [h.strip() for h in reader.fieldnames if h is not None]
+    for raw in reader:
+        cleaned = {
+            (k.strip() if k is not None else ""): (v.strip() if isinstance(v, str) else v)
+            for k, v in raw.items()
+        }
+        if all(v in (None, "") for v in cleaned.values()):
+            continue
+        rows.append(cleaned)
 
     missing = [col for col in REQUIRED_CSV_HEADERS if col not in headers]
     if missing:
@@ -48,6 +47,12 @@ def load_requests_csv(path: str | Path) -> list[dict[str, Any]]:
         )
         return [_CsvHeaderDiagnostic(headers=headers, reason=reason), *rows]
     return rows
+
+
+def load_requests_csv(path: str | Path) -> list[dict[str, Any]]:
+    """Read a CSV (`time,id,source,dest` with header) into raw row dicts for validation."""
+    with Path(path).open("r", encoding="utf-8-sig", newline="") as f:
+        return parse_requests_csv_text(f.read())
 
 
 def format_positions_csv(event_log: EventLog) -> str:

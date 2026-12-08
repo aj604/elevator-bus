@@ -82,6 +82,8 @@ def _http_request(
     body: Any = None,
     *,
     raw_body: bytes | None = None,
+    extra_headers: dict[str, str] | None = None,
+    content_type: str | None = "application/json",
 ) -> tuple[int, dict[str, str], bytes]:
     conn = http.client.HTTPConnection(server.host, server.port, timeout=10)
     try:
@@ -89,10 +91,14 @@ def _http_request(
         payload_bytes: bytes | None = None
         if raw_body is not None:
             payload_bytes = raw_body
-            headers["Content-Type"] = "application/json"
+            if content_type is not None:
+                headers["Content-Type"] = content_type
         elif body is not None:
             payload_bytes = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
+            if content_type is not None:
+                headers["Content-Type"] = content_type
+        if extra_headers:
+            headers.update(extra_headers)
         conn.request(method, path, body=payload_bytes, headers=headers)
         resp = conn.getresponse()
         data = resp.read()
@@ -1609,26 +1615,48 @@ const sandbox = {
     }
     if (path === "/api/compare") {
       compareCallCount += 1;
-      const payload =
-        compareCallCount === 1
-          ? {
-              payload: { mode: "comparison", runs: [] },
-              cli_command: "python -m elevator_bus compare",
-              rejected_counts: { a: 1, b: 1 },
-              runs: [
-                { summary: { rejected: [{ reason: "dest floor 99 out of range 1..12" }] } },
-                { summary: { rejected: [{ reason: "dest floor 99 out of range 1..12" }] } },
-              ],
-            }
-          : {
-              payload: { mode: "comparison", runs: [] },
-              cli_command: "python -m elevator_bus compare",
-              rejected_counts: { a: 1, b: 3 },
-              runs: [
-                { summary: { rejected: [{ reason: "dest floor 99 out of range 1..12" }] } },
-                { summary: { rejected: [{ reason: "no elevator serves 2 -> 12" }] } },
-              ],
-            };
+      let payload;
+      if (compareCallCount === 1) {
+        payload = {
+          payload: { mode: "comparison", runs: [] },
+          cli_command: "python -m elevator_bus compare",
+          rejected_counts: { a: 1, b: 1 },
+          runs: [
+            { summary: { rejected: [{ reason: "dest floor 99 out of range 1..12" }] } },
+            { summary: { rejected: [{ reason: "dest floor 99 out of range 1..12" }] } },
+          ],
+        };
+      } else if (compareCallCount === 2) {
+        payload = {
+          payload: { mode: "comparison", runs: [] },
+          cli_command: "python -m elevator_bus compare",
+          rejected_counts: { a: 1, b: 3 },
+          runs: [
+            { summary: { rejected: [{ reason: "dest floor 99 out of range 1..12" }] } },
+            { summary: { rejected: [{ reason: "no elevator serves 2 -> 12" }] } },
+          ],
+        };
+      } else if (compareCallCount === 3) {
+        payload = {
+          payload: { mode: "comparison", runs: [] },
+          cli_command: "python -m elevator_bus compare",
+          rejected_counts: { a: 1, b: 1 },
+          runs: [
+            { summary: { rejected: [{ row_index: 1, raw: "b", reason: "no elevator serves 2 -> 4" }] } },
+            { summary: { rejected: [{ row_index: 0, raw: "a", reason: "no elevator serves 4 -> 5" }] } },
+          ],
+        };
+      } else {
+        payload = {
+          payload: { mode: "comparison", runs: [] },
+          cli_command: "python -m elevator_bus compare",
+          rejected_counts: { a: 1, b: 1 },
+          runs: [
+            { summary: { rejected: [{ row_index: 0, raw: "p1", reason: "duplicate id" }] } },
+            { summary: { rejected: [{ row_index: 2, raw: "p3", reason: "duplicate id" }] } },
+          ],
+        };
+      }
       return { ok: true, status: 200, json: async () => payload };
     }
     throw new Error(`Unexpected fetch: ${path}`);
@@ -1685,6 +1713,20 @@ vm.runInNewContext(fs.readFileSync(studioJsPath, "utf8"), sandbox);
   assert(!rejBanner.classList.contains("collapsed"), "rejected banner must stay visible");
   assert.strictEqual(rejText.textContent, "Rejected rows (A: 1, B: 3) (dest floor 99 out of range 1..12)");
 
+  // 4) Equal counts with DIFFERENT rejected rows/reasons must NOT collapse or hide Run B
+  await elements.get("btn-studio-run").click();
+  assert(!rejBanner.classList.contains("collapsed"), "rejected banner must stay visible");
+  assert(!rejText.textContent.startsWith("1 row rejected"), "distinct equal-count rejections must not collapse");
+  assert(rejText.textContent.includes("A: 1"), `missing Run A in banner: ${rejText.textContent}`);
+  assert(rejText.textContent.includes("B: 1"), `missing Run B in banner: ${rejText.textContent}`);
+  assert(rejText.textContent.includes("2 -> 4"), `missing Run A reason in banner: ${rejText.textContent}`);
+  assert(rejText.textContent.includes("4 -> 5"), `missing Run B reason in banner: ${rejText.textContent}`);
+
+  // 5) Equal counts with same reason on DIFFERENT row indices must NOT collapse
+  await elements.get("btn-studio-run").click();
+  assert(!rejText.textContent.startsWith("1 row rejected"), "same-reason different-row rejections must not collapse");
+  assert(rejText.textContent.includes("row 1") && rejText.textContent.includes("row 3"));
+
   console.log("OK");
 })().catch((err) => {
   console.error(err);
@@ -1700,3 +1742,285 @@ vm.runInNewContext(fs.readFileSync(studioJsPath, "utf8"), sandbox);
     )
     assert proc.returncode == 0, f"studio.js regression check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "OK" in proc.stdout
+
+
+def test_studio_blank_csv_and_csv_limits(studio_server: StudioHTTPServer) -> None:
+    """Blank csv_text returns 400; hostile CSV time/row counts return 400 without stalling."""
+    # Finding 7: blank / whitespace csv_text must fail with 400 (not fall back to up_peak).
+    for blank in ("", "   ", "\n\t \n"):
+        st, body = _json_request(studio_server, "POST", "/api/simulate", {"csv_text": blank})
+        assert st == 400, f"expected 400 for blank csv_text={blank!r}, got {st}: {body}"
+        assert "csv_text" in body["error"].lower()
+
+        st_cmp, body_cmp = _json_request(
+            studio_server,
+            "POST",
+            "/api/compare",
+            {"csv_text": blank, "run_a": {"dispatcher": "round_robin"}, "run_b": {"dispatcher": "cost_based"}},
+        )
+        assert st_cmp == 400
+
+    # Omitted or null csv_text still uses synthetic workload cleanly.
+    st_none, body_none = _json_request(
+        studio_server, "POST", "/api/simulate", {"csv_text": None, "num_requests": 5, "duration": 20}
+    )
+    assert st_none == 200
+    assert body_none["summary"]["total_passengers"] == 5
+
+    # Finding 4 class in Studio: delimiter-only CSV header emits header diagnostic, not empty [].
+    st_delim, body_delim = _json_request(
+        studio_server, "POST", "/api/simulate", {"csv_text": ",,,\n"}
+    )
+    assert st_delim == 200
+    assert body_delim["summary"]["rejected_count"] == 1
+    assert "missing required header" in body_delim["summary"]["rejected"][0]["reason"].lower()
+
+    # Finding 8: hostile high arrival tick returns 400 immediately.
+    st_tick, body_tick = _json_request(
+        studio_server,
+        "POST",
+        "/api/simulate",
+        {"csv_text": "time,id,source,dest\n0,p1,1,4\n2000000,p2,1,5\n"},
+    )
+    assert st_tick == 400
+    assert "5000" in body_tick["error"]
+
+    st_tick_bound, body_tick_bound = _json_request(
+        studio_server,
+        "POST",
+        "/api/simulate",
+        {"csv_text": "time,id,source,dest\n5001,p1,1,4\n"},
+    )
+    assert st_tick_bound == 400
+
+    # Finding 8: CSV exceeding 2000 data rows returns 400 immediately.
+    many_rows = "time,id,source,dest\n" + "".join(f"0,p{i},1,4\n" for i in range(2001))
+    st_rows, body_rows = _json_request(
+        studio_server, "POST", "/api/simulate", {"csv_text": many_rows}
+    )
+    assert st_rows == 400
+    assert "2000" in body_rows["error"]
+
+
+def test_studio_compare_cli_command_accuracy_and_exponents(
+    studio_server: StudioHTTPServer, tmp_path: Path
+) -> None:
+    """Findings 9 & 10: non-Cartesian pairs and differing fair_cost exponents emit runnable exact recipes."""
+    import shlex
+    from elevator_bus.viewer import main as viewer_main
+
+    # Finding 9: fair_cost/stay vs cost_based/adaptive is NOT a 4-run CLI cross-product.
+    st_nc, resp_nc = _json_request(
+        studio_server,
+        "POST",
+        "/api/compare",
+        {
+            "num_floors": 8,
+            "num_elevators": 2,
+            "workload": "up_peak",
+            "num_requests": 8,
+            "duration": 20,
+            "run_a": {"dispatcher": "fair_cost", "idle_policy": "stay", "fairness_weight": 1.0},
+            "run_b": {"dispatcher": "cost_based", "idle_policy": "adaptive"},
+        },
+    )
+    assert st_nc == 200
+    cmd_nc = resp_nc["cli_command"]
+    assert " compare " not in cmd_nc, f"must not emit 4-run compare cross-product: {cmd_nc}"
+    assert "--event-log-out run_a.json" in cmd_nc
+    assert "--event-log-out run_b.json" in cmd_nc
+    assert "elevator_bus.viewer" in cmd_nc
+
+    # Finding 9 (banking axis): round_robin/equal_bands vs cost_based/balanced_bands is also non-Cartesian.
+    st_bk, resp_bk = _json_request(
+        studio_server,
+        "POST",
+        "/api/compare",
+        {
+            "num_floors": 12,
+            "num_elevators": 4,
+            "num_banks": 2,
+            "workload": "up_peak",
+            "num_requests": 8,
+            "duration": 20,
+            "run_a": {"dispatcher": "round_robin", "banking_mode": "equal_bands"},
+            "run_b": {"dispatcher": "cost_based", "banking_mode": "balanced_bands"},
+        },
+    )
+    assert st_bk == 200
+    assert " compare " not in resp_bk["cli_command"]
+    assert "--banking-mode equal_bands" in resp_bk["cli_command"]
+    assert "--banking-mode balanced_bands" in resp_bk["cli_command"]
+
+    # Finding 10: fair_cost(w=1, a=2) vs fair_cost(w=1, a=4) must preserve both exponents and NOT collapse.
+    st_exp, resp_exp = _json_request(
+        studio_server,
+        "POST",
+        "/api/compare",
+        {
+            "num_floors": 8,
+            "num_elevators": 2,
+            "workload": "up_peak",
+            "num_requests": 8,
+            "duration": 20,
+            "run_a": {
+                "dispatcher": "fair_cost",
+                "fairness_weight": 1.0,
+                "fairness_exponent": 2.0,
+            },
+            "run_b": {
+                "dispatcher": "fair_cost",
+                "fairness_weight": 1.0,
+                "fairness_exponent": 4.0,
+            },
+        },
+    )
+    assert st_exp == 200
+    cmd_exp = resp_exp["cli_command"]
+    assert " compare " not in cmd_exp
+    assert "--fairness-exponent 4" in cmd_exp
+    assert "--event-log-out run_a.json" in cmd_exp
+    assert "--event-log-out run_b.json" in cmd_exp
+
+    # Execute the emitted 3-command recipe end-to-end inside tmp_path to prove it is valid!
+    subcmds = [shlex.split(part.strip()) for part in cmd_exp.split("&&")]
+    assert len(subcmds) == 3
+    run_a_json = tmp_path / "run_a.json"
+    run_b_json = tmp_path / "run_b.json"
+    cmp_html = tmp_path / "compare.html"
+
+    def _rewrite_paths(tokens: list[str]) -> list[str]:
+        mapping = {
+            "run_a.json": str(run_a_json),
+            "run_b.json": str(run_b_json),
+            "compare.html": str(cmp_html),
+        }
+        return [mapping.get(tok, tok) for tok in tokens]
+
+    assert subcmds[0][:3] == ["python", "-m", "elevator_bus"]
+    assert subcmds[1][:3] == ["python", "-m", "elevator_bus"]
+    assert subcmds[2][:3] == ["python", "-m", "elevator_bus.viewer"]
+    assert cli_main([*_rewrite_paths(subcmds[0][3:]), "--output-dir", str(tmp_path / "a")]) == 0
+    assert cli_main([*_rewrite_paths(subcmds[1][3:]), "--output-dir", str(tmp_path / "b")]) == 0
+    assert viewer_main(_rewrite_paths(subcmds[2][3:])) == 0
+    assert cmp_html.is_file() and cmp_html.stat().st_size > 10_000
+
+
+def test_studio_post_security_host_origin_content_type(studio_server: StudioHTTPServer) -> None:
+    """Finding 11: do_POST enforces loopback Host, loopback Origin (if sent), and JSON Content-Type."""
+    # Start a live session to verify cross-origin / bad-Host POSTs cannot evict it.
+    st_start, live_resp = _json_request(
+        studio_server,
+        "POST",
+        "/api/live/start",
+        {"num_floors": 8, "num_elevators": 2, "compare": False, "live_mode": "random", "arrival_rate": 0.5},
+    )
+    assert st_start == 200
+    sid = live_resp["session_id"]
+    try:
+        # 1. Cross-origin text/plain POST with foreign Host + Origin (exact attack in review) -> 403
+        st_evil, _, raw_evil = _http_request(
+            studio_server,
+            "POST",
+            "/api/live/stop",
+            raw_body=json.dumps({"session_id": sid}).encode("utf-8"),
+            content_type="text/plain",
+            extra_headers={
+                "Host": f"evil.example:{studio_server.port}",
+                "Origin": "https://evil.example",
+            },
+        )
+        assert st_evil == 403, f"expected 403, got {st_evil}: {raw_evil!r}"
+
+        # 2. Foreign Host alone -> 403
+        st_host, _, _ = _http_request(
+            studio_server,
+            "POST",
+            "/api/simulate",
+            {"num_requests": 2},
+            extra_headers={"Host": f"evil.example:{studio_server.port}"},
+        )
+        assert st_host == 403
+
+        # 3. Wrong port in Host -> 403
+        st_host_port, _, _ = _http_request(
+            studio_server,
+            "POST",
+            "/api/simulate",
+            {"num_requests": 2},
+            extra_headers={"Host": f"127.0.0.1:{studio_server.port + 1}"},
+        )
+        assert st_host_port == 403
+
+        # 4. Foreign Origin with valid loopback Host -> 403
+        st_origin, _, _ = _http_request(
+            studio_server,
+            "POST",
+            "/api/live/stop",
+            {"session_id": sid},
+            extra_headers={"Origin": "https://evil.example"},
+        )
+        assert st_origin == 403
+
+        # 5. Loopback Origin on wrong port -> 403
+        st_origin_port, _, _ = _http_request(
+            studio_server,
+            "POST",
+            "/api/simulate",
+            {"num_requests": 2},
+            extra_headers={"Origin": f"http://127.0.0.1:{studio_server.port + 1}"},
+        )
+        assert st_origin_port == 403
+
+        # 6. Null Origin -> 403
+        st_origin_null, _, _ = _http_request(
+            studio_server,
+            "POST",
+            "/api/simulate",
+            {"num_requests": 2},
+            extra_headers={"Origin": "null"},
+        )
+        assert st_origin_null == 403
+
+        # 7. Non-JSON Content-Type (text/plain) -> 415
+        st_ct, _, _ = _http_request(
+            studio_server,
+            "POST",
+            "/api/live/stop",
+            raw_body=json.dumps({"session_id": sid}).encode("utf-8"),
+            content_type="text/plain",
+        )
+        assert st_ct == 415
+
+        # 8. Missing Content-Type -> 415
+        st_no_ct, _, _ = _http_request(
+            studio_server,
+            "POST",
+            "/api/simulate",
+            raw_body=b"{}",
+            content_type=None,
+        )
+        assert st_no_ct == 415
+
+        # Live session must STILL be alive because every rejected POST aborted before handling!
+        st_step, step_resp = _json_request(
+            studio_server, "POST", "/api/live/step", {"session_id": sid, "steps": 1}
+        )
+        assert st_step == 200
+        assert step_resp["tick"] == 1
+
+        # 9. Valid localhost Host + Origin + application/json; charset=utf-8 -> 200
+        st_ok, _, raw_ok = _http_request(
+            studio_server,
+            "POST",
+            "/api/simulate",
+            {"num_requests": 3, "duration": 10},
+            content_type="application/json; charset=utf-8",
+            extra_headers={
+                "Host": f"localhost:{studio_server.port}",
+                "Origin": f"http://localhost:{studio_server.port}",
+            },
+        )
+        assert st_ok == 200, f"expected 200, got {st_ok}: {raw_ok!r}"
+    finally:
+        _json_request(studio_server, "POST", "/api/live/stop", {"session_id": sid})

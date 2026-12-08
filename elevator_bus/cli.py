@@ -499,9 +499,24 @@ def _paths_alias(a: Path, b: Path) -> bool:
     rb = b.resolve()
     return (
         ra == rb
-        or (ra.parent == rb.parent and ra.name.lower() == rb.name.lower())
+        or tuple(p.lower() for p in ra.parts) == tuple(p.lower() for p in rb.parts)
         or (ra.exists() and rb.exists() and ra.samefile(rb))
     )
+
+
+def _path_is_strict_ancestor(ancestor: Path, descendant: Path) -> bool:
+    """Return True if `ancestor` is a parent directory of `descendant`."""
+    ra = ancestor.resolve()
+    rb = descendant.resolve()
+    pa = tuple(p.lower() for p in ra.parts)
+    pb = tuple(p.lower() for p in rb.parts)
+    if len(pa) < len(pb) and pb[: len(pa)] == pa:
+        return True
+    if ra.exists():
+        for parent in rb.parents:
+            if parent.exists() and ra.samefile(parent):
+                return True
+    return False
 
 
 def _validate_cli_output_paths(
@@ -510,16 +525,30 @@ def _validate_cli_output_paths(
     input_path: Path | None,
     parser: argparse.ArgumentParser,
 ) -> None:
-    """Reject output paths that alias the input CSV or collide with each other."""
+    """Reject output paths that alias/conflict with the input CSV or each other."""
     for idx, (desc, out_path) in enumerate(outputs):
-        if input_path is not None and _paths_alias(out_path, input_path):
-            parser.error(
-                f"{desc} path ({out_path}) would overwrite input file ({input_path})"
-            )
+        if input_path is not None:
+            if _paths_alias(out_path, input_path):
+                parser.error(
+                    f"{desc} path ({out_path}) would overwrite input file ({input_path})"
+                )
+            if _path_is_strict_ancestor(input_path, out_path) or _path_is_strict_ancestor(
+                out_path, input_path
+            ):
+                parser.error(
+                    f"{desc} path ({out_path}) conflicts with input file path ({input_path})"
+                )
         for other_desc, other_path in outputs[:idx]:
             if _paths_alias(out_path, other_path):
                 parser.error(
                     f"{desc} path ({out_path}) collides with {other_desc} path ({other_path})"
+                )
+            if _path_is_strict_ancestor(out_path, other_path) or _path_is_strict_ancestor(
+                other_path, out_path
+            ):
+                parser.error(
+                    f"{desc} path ({out_path}) conflicts with {other_desc} path "
+                    f"({other_path}): one path is an ancestor of the other"
                 )
 
 
@@ -717,6 +746,10 @@ def _run_compare_cli(argv: Sequence[str]) -> int:
         if _paths_alias(args.viewer_out, args.output_dir):
             parser.error(
                 f"viewer output path ({args.viewer_out}) cannot match output directory ({args.output_dir})"
+            )
+        if _path_is_strict_ancestor(args.viewer_out, args.output_dir):
+            parser.error(
+                f"viewer output path ({args.viewer_out}) cannot be an ancestor of output directory ({args.output_dir})"
             )
         compare_outputs.append(("viewer output", args.viewer_out))
 

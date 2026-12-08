@@ -831,3 +831,105 @@ def test_session_resets_reused_dispatcher_and_idle_policy() -> None:
     assert sess1.to_event_log() == sess2.to_event_log()
 
 
+def test_incremental_wait_stats_and_batch_compute_metrics_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch run_simulation disables per-tick wait sorting; live session maintains sorted waits incrementally."""
+    from collections import deque
+    import elevator_bus.engine as engine_mod
+    from elevator_bus.workloads import generate_workload
+
+    config = SimulationConfig(num_floors=12, num_elevators=3, capacity=4)
+    reqs = generate_workload("up_peak", num_floors=12, num_requests=60, duration=40, seed=11)
+
+    # 1. Batch run_simulation must not call built-in sorted() OR _record_wait() per tick.
+    sort_calls = 0
+    record_wait_calls = 0
+    real_sorted = sorted
+    real_record_wait = SimulationSession._record_wait
+
+    def _counting_sorted(*args: Any, **kwargs: Any) -> Any:
+        nonlocal sort_calls
+        sort_calls += 1
+        return real_sorted(*args, **kwargs)
+
+    def _counting_record_wait(self: SimulationSession, wait_ticks: int) -> None:
+        nonlocal record_wait_calls
+        record_wait_calls += 1
+        real_record_wait(self, wait_ticks)
+
+    monkeypatch.setattr(engine_mod, "sorted", _counting_sorted, raising=False)
+    monkeypatch.setattr(SimulationSession, "_record_wait", _counting_record_wait)
+    batch_log = run_simulation(reqs, config, RoundRobinDispatcher(), StayIdlePolicy())
+    assert sort_calls == 0
+    assert record_wait_calls == 0
+
+    # 2. Live SimulationSession with compute_metrics=True avoids calling sorted() per tick
+    #    while maintaining exact incremental _sorted_waits across evictions.
+    session = SimulationSession(
+        config,
+        RoundRobinDispatcher(),
+        StayIdlePolicy(),
+        max_history_ticks=40,
+        rolling_window=8,
+        compute_metrics=True,
+    )
+    reqs_by_tick: dict[int, list[Request]] = {}
+    for r in reqs:
+        reqs_by_tick.setdefault(r.time, []).append(r)
+
+    last_res = None
+    while session.total_delivered < len(reqs):
+        last_res = session.step(reqs_by_tick.get(session.tick, ()))
+        assert session._sorted_waits == real_sorted(session._wait_samples)
+        if session._wait_samples:
+            assert last_res.max_wait == pytest.approx(float(max(session._wait_samples)))
+            assert last_res.avg_wait == pytest.approx(
+                sum(session._wait_samples) / len(session._wait_samples)
+            )
+    assert sort_calls == 0
+    assert last_res is not None and last_res.p95_wait is not None
+
+    # 3. compute_metrics=False skips wait/total tracking and yields identical EventLog.
+    sess_no_metrics = SimulationSession(
+        config, RoundRobinDispatcher(), StayIdlePolicy(), compute_metrics=False
+    )
+    while sess_no_metrics.total_delivered < len(reqs):
+        res = sess_no_metrics.step(reqs_by_tick.get(sess_no_metrics.tick, ()))
+        assert res.avg_wait is None and res.p95_wait is None and res.max_wait is None
+    assert sess_no_metrics._wait_samples == deque()
+    assert sess_no_metrics._sorted_waits == []
+    assert sess_no_metrics.to_event_log().to_dict() == batch_log.to_dict()
+
+    with pytest.raises(ValueError, match="compute_metrics"):
+        SimulationSession(
+            config, RoundRobinDispatcher(), StayIdlePolicy(), compute_metrics="no"  # type: ignore[arg-type]
+        )
+
+
+def test_live_feed_arrival_rate_upper_bound() -> None:
+    """Absurd arrival_rate values raise ValueError immediately instead of hanging in Poisson sampling."""
+    import random
+    from elevator_bus.workloads import MAX_LIVE_ARRIVAL_RATE, _sample_poisson
+
+    with pytest.raises(ValueError, match="arrival_rate"):
+        LiveFeedGenerator(num_floors=10, arrival_rate=1e20)
+
+    with pytest.raises(ValueError, match="arrival_rate"):
+        LiveFeedGenerator(num_floors=10, arrival_rate=MAX_LIVE_ARRIVAL_RATE + 0.1)
+
+    gen = LiveFeedGenerator(num_floors=10, arrival_rate=10.0, seed=3)
+    with pytest.raises(ValueError, match="arrival_rate"):
+        gen.set_arrival_rate(1e20)
+    assert gen.arrival_rate == 10.0
+
+    # Boundary value at MAX_LIVE_ARRIVAL_RATE succeeds cleanly without hanging.
+    gen.set_arrival_rate(MAX_LIVE_ARRIVAL_RATE)
+    assert gen.arrival_rate == MAX_LIVE_ARRIVAL_RATE
+    batch = gen.next_tick(0)
+    assert len(batch) > 0
+
+    with pytest.raises(ValueError, match="lam"):
+        _sample_poisson(random.Random(0), 1e20)
+
+
