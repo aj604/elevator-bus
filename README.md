@@ -3,7 +3,7 @@
 A deterministic, discrete-time **destination-dispatch elevator system simulator** in pure Python — with pluggable scheduling algorithms, adaptive idle staging, RTT-balanced express banking, offline Three.js 3D/2D replays, and a zero-dependency local interactive **Studio** web app.
 
 - **Zero runtime dependencies:** Simulation engine, CSV/summary outputs, comparison runner, offline 3D HTML viewer generator (with vendored Three.js), and local Studio server all run on the **Python 3.11+ standard library only** (`pytest>=8.0` is used only for the test suite).
-- **Full transparency:** Every physical rule, stop-timing phase, dispatch contract, and validation invariant is documented below and enforced by 383 automated tests, including a 360-cell deterministic invariant fuzz matrix.
+- **Full transparency:** Every physical rule, stop-timing phase, dispatch contract, and validation invariant is documented below and enforced by 390 automated tests, including a 360-cell deterministic invariant fuzz matrix.
 
 ---
 
@@ -26,6 +26,20 @@ A deterministic, discrete-time **destination-dispatch elevator system simulator*
 ## Quick Start
 
 No `pip install`, virtual environment, or external package is required to run simulations, generate replays, or launch the Studio. From the repository root:
+
+### Make targets
+
+A `Makefile` wraps the common commands (run `make` to list them). Override the interpreter with `PYTHON=...` (default `python3`) and the output root with `OUT=...` (default `out`).
+
+| Target | Runs |
+| --- | --- |
+| `make sample` | Quick Start step 1 (`examples/sample.csv` → `out/sample/`, incl. `replay.html`) |
+| `make compare` | Quick Start step 2 (all dispatchers on `examples/morning_rush.csv` → `out/morning_rush/`) |
+| `make studio` | Quick Start step 3 (`python3 -m elevator_bus studio`) |
+| `make smoke` | CI's stdlib-only smoke run (→ `out/smoke/`) |
+| `make install` | `pip install "pytest>=8.0"` |
+| `make test` | `python3 -m pytest -q` |
+| `make clean` | Removes `out/`, `.pytest_cache`, `__pycache__` |
 
 ### 1. Run on the sample CSV (`examples/sample.csv`)
 
@@ -548,10 +562,10 @@ log = simulate([(0, "p1", 1, 8)], num_floors=10, num_elevators=2, dispatcher="to
 Run the full test suite (requires `pytest>=8.0`):
 
 ```bash
-python3 -m pytest -q
+python3 -m pytest -q   # or: make test
 ```
 
-- **383 tests** covering engine state transitions, exact hand-calculated `2t + n*t` and `0t` timings, FIFO boarding / LIFO alighting, reverse-direction pickup chasing, `REPOSITIONING` preemption, validation edge cases, all dispatchers and idle policies, `SimulationSession` / `LiveFeedGenerator` parity, offline viewer payloads, and Studio HTTP/QA regression tests.
+- **390 tests** covering engine state transitions, exact hand-calculated `2t + n*t` and `0t` timings, FIFO boarding / LIFO alighting, reverse-direction pickup chasing, `REPOSITIONING` preemption, validation edge cases, all dispatchers and idle policies, `SimulationSession` / `LiveFeedGenerator` parity, offline viewer payloads, and Studio HTTP/QA regression tests.
 - **360-cell deterministic invariant fuzz matrix** (`tests/test_invariants_fuzz.py`): crosses all **5 dispatchers × 4 idle policies × 2 dwell modes (`0t`, `2t + n*t`) × 3 banking modes × 3 tight capacities (`1, 2, 4`)** with burst workloads, asserting universal invariants (zero missed deliveries, capacity compliance, direction consistency, FIFO/LIFO ordering, express floor constraints, `no-peeking` spy wrappers, `EventLog` JSON round-trip equality, and bit-for-bit repeat-run determinism), plus **20 causal prefix-invariance tests** verifying that future requests after tick `T` never alter any state or event at `<= T`.
 - **CI matrix** (`.github/workflows/ci.yml`): runs on **Python 3.11, 3.12, and 3.13**, executing a **zero-dependency stdlib smoke test** (`python -m elevator_bus examples/sample.csv --floors 60 --elevators 4`) before installing `pytest` and running the full suite.
 

@@ -16,3 +16,6 @@ build/
 .DS_Store
 .vscode/
 .idea/
+
+# Generated outputs
+out/
