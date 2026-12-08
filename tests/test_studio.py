@@ -22,6 +22,12 @@ from elevator_bus import (
     list_workload_regimes,
 )
 from elevator_bus.cli import main as cli_main
+from elevator_bus.comparison import build_banking_served_floors, run_comparison
+from elevator_bus.cost_dispatchers import tune_fair_cost_dispatcher
+from elevator_bus.engine import SimulationSession, run_simulation
+from elevator_bus.io import compute_summary
+from elevator_bus.models import Request, SimulationConfig, TimingConfig
+from elevator_bus.strategies import resolve_dispatcher, resolve_idle_policy
 from elevator_bus.studio import (
     CURATED_PRESETS,
     DEFAULT_HOST,
@@ -35,6 +41,25 @@ from elevator_bus.studio import (
     run_studio,
 )
 from elevator_bus.viewer import extract_viewer_payload
+from elevator_bus.workloads import generate_workload
+
+
+def _count_repositioning_ticks(ticks: list[dict[str, Any]]) -> int:
+    return sum(
+        1
+        for tick in ticks
+        for elev in tick["elevators"]
+        if elev["door_state"] == "REPOSITIONING"
+    )
+
+
+def _count_live_repositioning_ticks(frames: list[dict[str, Any]], side: str | None = None) -> int:
+    return sum(
+        1
+        for frame in frames
+        for elev in (frame[side]["snapshot"]["elevators"] if side else frame["snapshot"]["elevators"])
+        if elev["door_state"] == "REPOSITIONING"
+    )
 
 
 @pytest.fixture
@@ -220,6 +245,118 @@ def test_simulate_endpoint_seeded_and_csv(studio_server: StudioHTTPServer) -> No
     assert "--banking-mode balanced_bands" in resp["cli_command"]
     assert "--door-open-ticks 0" in resp["cli_command"]
 
+    # Behavioral proof: banking_mode, dispatcher (+ fairness tuning), and idle_policy
+    # actually drive the underlying simulation rather than only echoed response metadata.
+    zero_timing = TimingConfig(
+        door_open_ticks=0,
+        transfer_ticks_per_passenger=0,
+        door_close_ticks=0,
+    )
+    expected_served = build_banking_served_floors(
+        "balanced_bands",
+        num_floors=12,
+        num_elevators=4,
+        capacity=8,
+        timing=zero_timing,
+    )
+    assert expected_served is not None
+    assert resp["payload"]["event_log"]["config"]["served_floors"] == [
+        sorted(floors) for floors in expected_served
+    ]
+    assert len(resp["payload"]["building_layout"]["banks"]) > 1
+
+    direct_cfg = SimulationConfig(
+        num_floors=12,
+        num_elevators=4,
+        capacity=8,
+        timing=zero_timing,
+        served_floors=expected_served,
+    )
+    direct_reqs = generate_workload(
+        "up_peak",
+        num_floors=12,
+        num_requests=24,
+        duration=60,
+        seed=5,
+        served_floors=expected_served,
+    )
+    direct_log = run_simulation(
+        direct_reqs,
+        config=direct_cfg,
+        dispatcher=tune_fair_cost_dispatcher("fair_cost", fairness_weight=1.25, fairness_exponent=2.5),
+        idle_policy=resolve_idle_policy("adaptive"),
+    )
+    assert resp["payload"]["event_log"]["ticks"] == direct_log.to_dict()["ticks"]
+    assert resp["summary"]["total_time"]["avg"] == pytest.approx(compute_summary(direct_log).total_time.avg)
+    assert _count_repositioning_ticks(resp["payload"]["event_log"]["ticks"]) > 0
+
+    # Comparing unbanded vs banded, round_robin vs cost_based, and stay vs adaptive on /api/simulate.
+    base_req = {
+        "num_floors": 12,
+        "num_elevators": 4,
+        "capacity": 8,
+        "door_open_ticks": 0,
+        "transfer_ticks_per_passenger": 0,
+        "door_close_ticks": 0,
+        "workload": "up_peak",
+        "seed": 5,
+        "num_requests": 24,
+        "duration": 60,
+    }
+    st_rr, resp_rr = _json_request(
+        studio_server,
+        "POST",
+        "/api/simulate",
+        {**base_req, "run": {"dispatcher": "round_robin", "idle_policy": "stay", "banking_mode": "unbanded"}},
+    )
+    st_cb, resp_cb = _json_request(
+        studio_server,
+        "POST",
+        "/api/simulate",
+        {**base_req, "run": {"dispatcher": "cost_based", "idle_policy": "stay", "banking_mode": "unbanded"}},
+    )
+    st_ad, resp_ad = _json_request(
+        studio_server,
+        "POST",
+        "/api/simulate",
+        {**base_req, "run": {"dispatcher": "cost_based", "idle_policy": "adaptive", "banking_mode": "unbanded"}},
+    )
+    assert st_rr == 200 and st_cb == 200 and st_ad == 200
+    assert resp_rr["payload"]["event_log"]["config"]["served_floors"] == [
+        list(range(1, 13)) for _ in range(4)
+    ]
+    assert resp_rr["payload"]["event_log"]["config"]["served_floors"] != resp["payload"]["event_log"]["config"]["served_floors"]
+    assert len(resp_rr["payload"]["building_layout"]["banks"]) == 1
+
+    unbanded_cfg = SimulationConfig(num_floors=12, num_elevators=4, capacity=8, timing=zero_timing)
+    unbanded_reqs = generate_workload("up_peak", num_floors=12, num_requests=24, duration=60, seed=5)
+    direct_rr = run_simulation(
+        unbanded_reqs,
+        config=unbanded_cfg,
+        dispatcher=resolve_dispatcher("round_robin"),
+        idle_policy=resolve_idle_policy("stay"),
+    )
+    direct_cb = run_simulation(
+        unbanded_reqs,
+        config=unbanded_cfg,
+        dispatcher=resolve_dispatcher("cost_based"),
+        idle_policy=resolve_idle_policy("stay"),
+    )
+    direct_ad = run_simulation(
+        unbanded_reqs,
+        config=unbanded_cfg,
+        dispatcher=resolve_dispatcher("cost_based"),
+        idle_policy=resolve_idle_policy("adaptive"),
+    )
+    assert resp_rr["payload"]["event_log"]["ticks"] == direct_rr.to_dict()["ticks"]
+    assert resp_cb["payload"]["event_log"]["ticks"] == direct_cb.to_dict()["ticks"]
+    assert resp_ad["payload"]["event_log"]["ticks"] == direct_ad.to_dict()["ticks"]
+    assert resp_rr["payload"]["event_log"]["ticks"] != resp_cb["payload"]["event_log"]["ticks"]
+    assert resp_rr["summary"]["total_time"]["avg"] != resp_cb["summary"]["total_time"]["avg"]
+    assert _count_repositioning_ticks(resp_cb["payload"]["event_log"]["ticks"]) == 0
+    assert _count_repositioning_ticks(resp_ad["payload"]["event_log"]["ticks"]) > 0
+    assert resp_cb["payload"]["event_log"]["ticks"] != resp_ad["payload"]["event_log"]["ticks"]
+
     # Verify fair_cost tuning actually configures the dispatcher instance (not only response metadata).
     from elevator_bus.studio import _RunSpec
 
@@ -308,6 +445,68 @@ def test_compare_endpoint_ab_multi_and_sweep(studio_server: StudioHTTPServer) ->
     assert "--banking-modes equal_bands,balanced_bands" in resp["cli_command"]
     assert "Mean Total" in resp["table_text"]
 
+    # Behavioral proof: equal_bands vs balanced_bands actually configure distinct served_floors & banks.
+    expected_equal = build_banking_served_floors("equal_bands", num_floors=20, num_elevators=4, num_banks=2)
+    expected_balanced = build_banking_served_floors(
+        "balanced_bands", num_floors=20, num_elevators=4, num_banks=2
+    )
+    assert expected_equal is not None and expected_balanced is not None
+    run_payloads = resp["payload"]["runs"]
+    assert run_payloads[0]["event_log"]["config"]["served_floors"] == [sorted(s) for s in expected_equal]
+    assert run_payloads[1]["event_log"]["config"]["served_floors"] == [sorted(s) for s in expected_balanced]
+    assert (
+        run_payloads[0]["event_log"]["config"]["served_floors"]
+        != run_payloads[1]["event_log"]["config"]["served_floors"]
+    )
+    assert len(run_payloads[0]["building_layout"]["banks"]) == 2
+    assert len(run_payloads[1]["building_layout"]["banks"]) == 2
+    assert run_payloads[0]["building_layout"]["banks"] != run_payloads[1]["building_layout"]["banks"]
+
+    # 1b. Explicit A vs B with different dispatcher & idle policy (round_robin+stay vs cost_based+adaptive).
+    ab_status, ab_resp = _json_request(
+        studio_server,
+        "POST",
+        "/api/compare",
+        {
+            "num_floors": 12,
+            "num_elevators": 4,
+            "door_open_ticks": 0,
+            "transfer_ticks_per_passenger": 0,
+            "door_close_ticks": 0,
+            "workload": "up_peak",
+            "seed": 5,
+            "num_requests": 24,
+            "duration": 60,
+            "run_a": {"dispatcher": "round_robin", "idle_policy": "stay", "banking_mode": "unbanded"},
+            "run_b": {"dispatcher": "cost_based", "idle_policy": "adaptive", "banking_mode": "unbanded"},
+        },
+    )
+    assert ab_status == 200
+    ab_runs = ab_resp["payload"]["runs"]
+    ab_reqs = generate_workload("up_peak", num_floors=12, num_requests=24, duration=60, seed=5)
+    ab_cfg = SimulationConfig(
+        num_floors=12,
+        num_elevators=4,
+        timing=TimingConfig(door_open_ticks=0, transfer_ticks_per_passenger=0, door_close_ticks=0),
+    )
+    direct_a = run_simulation(
+        ab_reqs,
+        config=ab_cfg,
+        dispatcher=resolve_dispatcher("round_robin"),
+        idle_policy=resolve_idle_policy("stay"),
+    )
+    direct_b = run_simulation(
+        ab_reqs,
+        config=ab_cfg,
+        dispatcher=resolve_dispatcher("cost_based"),
+        idle_policy=resolve_idle_policy("adaptive"),
+    )
+    assert ab_runs[0]["event_log"]["ticks"] == direct_a.to_dict()["ticks"]
+    assert ab_runs[1]["event_log"]["ticks"] == direct_b.to_dict()["ticks"]
+    assert ab_runs[0]["event_log"]["ticks"] != ab_runs[1]["event_log"]["ticks"]
+    assert _count_repositioning_ticks(ab_runs[0]["event_log"]["ticks"]) == 0
+    assert _count_repositioning_ticks(ab_runs[1]["event_log"]["ticks"]) > 0
+
     # 2. Multi-run sweep via `dispatchers`.
     sw_status, sw_resp = _json_request(
         studio_server,
@@ -330,25 +529,24 @@ def test_compare_endpoint_ab_multi_and_sweep(studio_server: StudioHTTPServer) ->
         "nearest_car",
         "cost_based",
     ]
+    sw_ticks = [r["event_log"]["ticks"] for r in sw_resp["payload"]["runs"]]
+    assert sw_ticks[0] != sw_ticks[2]
 
 
 def test_pareto_endpoint(studio_server: StudioHTTPServer) -> None:
     weights = [0.0, 0.5, 2.0]
-    status, resp = _json_request(
-        studio_server,
-        "POST",
-        "/api/pareto",
-        {
-            "num_floors": 10,
-            "num_elevators": 3,
-            "workload": "midday_interfloor",
-            "seed": 2,
-            "num_requests": 24,
-            "duration": 60,
-            "fairness_weights": weights,
-            "fairness_exponent": 2.0,
-        },
-    )
+    base_pareto_req = {
+        "num_floors": 12,
+        "num_elevators": 4,
+        "num_banks": 2,
+        "workload": "midday_interfloor",
+        "seed": 2,
+        "num_requests": 24,
+        "duration": 60,
+        "fairness_weights": weights,
+        "fairness_exponent": 2.0,
+    }
+    status, resp = _json_request(studio_server, "POST", "/api/pareto", base_pareto_req)
     assert status == 200
     assert resp["fairness_exponent"] == pytest.approx(2.0)
     pts = resp["points"]
@@ -362,6 +560,114 @@ def test_pareto_endpoint(studio_server: StudioHTTPServer) -> None:
         assert isinstance(p["missed_pickups"], int)
     assert "--dispatchers fair_cost" in resp["cli_command"]
     assert "--fairness-weights 0,0.5,2" in resp["cli_command"]
+
+    # Match default sweep against direct run_comparison.
+    unbanded_cfg = SimulationConfig(num_floors=12, num_elevators=4)
+    unbanded_reqs = generate_workload(
+        "midday_interfloor", num_floors=12, num_requests=24, duration=60, seed=2
+    )
+    direct_default = run_comparison(
+        unbanded_reqs,
+        config=unbanded_cfg,
+        dispatchers=["fair_cost"],
+        idle_policy="stay",
+        fairness_weights=weights,
+        fairness_exponent=2.0,
+    )
+    assert [p["mean_total"] for p in pts] == pytest.approx(
+        [r.summary.total_time.avg for r in direct_default.runs]
+    )
+
+    # Non-default idle_policy ("adaptive") actually changes Pareto outputs and CLI command.
+    st_idle, resp_idle = _json_request(
+        studio_server,
+        "POST",
+        "/api/pareto",
+        {**base_pareto_req, "idle_policy": "adaptive"},
+    )
+    assert st_idle == 200
+    assert "--idle-policy adaptive" in resp_idle["cli_command"]
+    direct_idle = run_comparison(
+        unbanded_reqs,
+        config=unbanded_cfg,
+        dispatchers=["fair_cost"],
+        idle_policy="adaptive",
+        fairness_weights=weights,
+        fairness_exponent=2.0,
+    )
+    idle_means = [p["mean_total"] for p in resp_idle["points"]]
+    assert idle_means == pytest.approx([r.summary.total_time.avg for r in direct_idle.runs])
+    assert idle_means != [p["mean_total"] for p in pts]
+
+    # Banded banking_mode ("balanced_bands") + non-default idle_policy ("return_to_lobby")
+    # actually drives served_floors & idle policy in run_comparison and updates cli_command.
+    st_bank, resp_bank = _json_request(
+        studio_server,
+        "POST",
+        "/api/pareto",
+        {**base_pareto_req, "banking_mode": "balanced_bands", "idle_policy": "return_to_lobby"},
+    )
+    assert st_bank == 200
+    assert "--banking-modes balanced_bands" in resp_bank["cli_command"]
+    assert "--num-banks 2" in resp_bank["cli_command"]
+    assert "--idle-policy return_to_lobby" in resp_bank["cli_command"]
+    balanced_sf = build_banking_served_floors(
+        "balanced_bands", num_floors=12, num_elevators=4, num_banks=2
+    )
+    assert balanced_sf is not None
+    banded_cfg = SimulationConfig(num_floors=12, num_elevators=4, served_floors=balanced_sf)
+    banded_reqs = generate_workload(
+        "midday_interfloor",
+        num_floors=12,
+        num_requests=24,
+        duration=60,
+        seed=2,
+        served_floors=balanced_sf,
+    )
+    direct_bank = run_comparison(
+        banded_reqs,
+        config=banded_cfg,
+        dispatchers=["fair_cost"],
+        idle_policy="return_to_lobby",
+        fairness_weights=weights,
+        fairness_exponent=2.0,
+    )
+    bank_means = [p["mean_total"] for p in resp_bank["points"]]
+    assert bank_means == pytest.approx([r.summary.total_time.avg for r in direct_bank.runs])
+    assert bank_means != [p["mean_total"] for p in pts]
+
+    # Also confirm balanced_bands with default stay differs from unbanded+stay and from balanced_bands+return_to_lobby.
+    st_bank_stay, resp_bank_stay = _json_request(
+        studio_server,
+        "POST",
+        "/api/pareto",
+        {**base_pareto_req, "banking_mode": "balanced_bands", "idle_policy": "stay"},
+    )
+    assert st_bank_stay == 200
+    bank_stay_means = [p["mean_total"] for p in resp_bank_stay["points"]]
+    assert bank_stay_means != [p["mean_total"] for p in pts]
+    assert bank_stay_means != bank_means
+
+    # Non-default fairness_exponent (4.0) drives engine output and updates cli_command.
+    st_exp, resp_exp = _json_request(
+        studio_server,
+        "POST",
+        "/api/pareto",
+        {**base_pareto_req, "fairness_exponent": 4.0},
+    )
+    assert st_exp == 200
+    assert "--fairness-exponent 4" in resp_exp["cli_command"]
+    direct_exp = run_comparison(
+        unbanded_reqs,
+        config=unbanded_cfg,
+        dispatchers=["fair_cost"],
+        idle_policy="stay",
+        fairness_weights=weights,
+        fairness_exponent=4.0,
+    )
+    exp_means = [p["mean_total"] for p in resp_exp["points"]]
+    assert exp_means == pytest.approx([r.summary.total_time.avg for r in direct_exp.runs])
+    assert exp_means != [p["mean_total"] for p in pts]
 
 
 # ---------------------------------------------------------------------------
@@ -419,6 +725,23 @@ def test_export_html_single_and_compare_are_offline_valid(studio_server: StudioH
     assert c_payload["mode"] == "comparison"
     assert len(c_payload["runs"]) == 2
     assert len(c_payload["active_pair"]) == 2
+    exp_reqs = generate_workload("up_peak", num_floors=8, num_requests=12, duration=30, seed=0)
+    exp_cfg = SimulationConfig(num_floors=8, num_elevators=2)
+    direct_exp_a = run_simulation(
+        exp_reqs,
+        config=exp_cfg,
+        dispatcher=resolve_dispatcher("round_robin"),
+        idle_policy=resolve_idle_policy("stay"),
+    )
+    direct_exp_b = run_simulation(
+        exp_reqs,
+        config=exp_cfg,
+        dispatcher=resolve_dispatcher("cost_based"),
+        idle_policy=resolve_idle_policy("adaptive"),
+    )
+    assert c_payload["runs"][0]["event_log"]["ticks"] == direct_exp_a.to_dict()["ticks"]
+    assert c_payload["runs"][1]["event_log"]["ticks"] == direct_exp_b.to_dict()["ticks"]
+    assert c_payload["runs"][0]["event_log"]["ticks"] != c_payload["runs"][1]["event_log"]["ticks"]
 
 
 # ---------------------------------------------------------------------------
@@ -637,6 +960,232 @@ def test_live_comparison_synchronized_feed_and_export(studio_server: StudioHTTPS
 
     st, _ = _json_request(studio_server, "POST", "/api/live/stop", {"session_id": sid})
     assert st == 200
+
+
+def test_live_start_applies_banking_dispatcher_and_idle_policy_for_a_and_b(
+    studio_server: StudioHTTPServer,
+) -> None:
+    # 1. Single live session: banking_mode="balanced_bands", dispatcher="fair_cost" (tuned),
+    #    idle_policy="return_to_lobby" actually configure session_a and drive behavior.
+    st, started_single = _json_request(
+        studio_server,
+        "POST",
+        "/api/live/start",
+        {
+            "num_floors": 16,
+            "num_elevators": 4,
+            "num_banks": 2,
+            "compare": False,
+            "mode": "random",
+            "arrival_rate": 0.0,
+            "seed": 3,
+            "run_a": {
+                "dispatcher": "fair_cost",
+                "idle_policy": "return_to_lobby",
+                "banking_mode": "balanced_bands",
+                "fairness_weight": 2.5,
+                "fairness_exponent": 3.0,
+            },
+        },
+    )
+    assert st == 200
+    sid_single = started_single["session_id"]
+    try:
+        expected_bal_16 = build_banking_served_floors(
+            "balanced_bands", num_floors=16, num_elevators=4, num_banks=2
+        )
+        assert expected_bal_16 is not None
+        assert started_single["payload"]["event_log"]["config"]["served_floors"] == [
+            sorted(s) for s in expected_bal_16
+        ]
+        assert len(started_single["payload"]["building_layout"]["banks"]) == 2
+
+        live_single = studio_server.session_manager.get(sid_single)
+        assert live_single.session_a.dispatcher.name == "fair_cost"
+        assert getattr(live_single.session_a.dispatcher, "fairness_weight", None) == pytest.approx(2.5)
+        assert getattr(live_single.session_a.dispatcher, "fairness_exponent", None) == pytest.approx(3.0)
+        assert live_single.session_a.idle_policy.name == "return_to_lobby"
+
+        # Inject trip at tick 0 (1->8) so car 0 heads up while car 1 stays idle at floor 1,
+        # then at tick 5 inject two low-bank trips (1->3, 1->4): fair_cost assigns both to idle
+        # car 1 (unlike round_robin which would cycle back to busy car 0), and after delivery
+        # return_to_lobby repositions cars back to floor 1.
+        st_inj0, inj0_s = _json_request(
+            studio_server,
+            "POST",
+            "/api/live/inject",
+            {"session_id": sid_single, "source": 1, "dest": 8},
+        )
+        assert st_inj0 == 200
+        st_s1, step_s1 = _json_request(
+            studio_server, "POST", "/api/live/step", {"session_id": sid_single, "steps": 5}
+        )
+        assert st_s1 == 200
+        _, inj1_s = _json_request(
+            studio_server, "POST", "/api/live/inject", {"session_id": sid_single, "source": 1, "dest": 3}
+        )
+        _, inj2_s = _json_request(
+            studio_server, "POST", "/api/live/inject", {"session_id": sid_single, "source": 1, "dest": 4}
+        )
+        st_s2, step_s2 = _json_request(
+            studio_server, "POST", "/api/live/step", {"session_id": sid_single, "steps": 25}
+        )
+        assert st_s2 == 200
+        all_single_frames = [*step_s1["frames"], *step_s2["frames"]]
+        assert _count_live_repositioning_ticks(all_single_frames) > 0
+        final_floors = [e["floor"] for e in all_single_frames[-1]["snapshot"]["elevators"]]
+        assert all(f == 1 for f in final_floors)
+        ev5_single = {
+            ev["passenger_id"]: ev["elevator_id"]
+            for ev in step_s2["frames"][0]["events"]
+            if ev["event_type"] == "assigned"
+        }
+        assert len(set(ev5_single.values())) == 1
+        direct_single = SimulationSession(
+            SimulationConfig(num_floors=16, num_elevators=4, served_floors=expected_bal_16),
+            tune_fair_cost_dispatcher("fair_cost", fairness_weight=2.5, fairness_exponent=3.0),
+            resolve_idle_policy("return_to_lobby"),
+        )
+        req_s0 = [Request(time=0, id=inj0_s["injected"][0]["id"], source=1, dest=8)]
+        req_s5 = [
+            Request(time=5, id=inj1_s["injected"][0]["id"], source=1, dest=3),
+            Request(time=5, id=inj2_s["injected"][0]["id"], source=1, dest=4),
+        ]
+        expected_single_snaps = [
+            direct_single.step(req_s0 if t == 0 else (req_s5 if t == 5 else ())).to_dict()["snapshot"]
+            for t in range(30)
+        ]
+        assert [f["snapshot"] for f in all_single_frames] == expected_single_snaps
+    finally:
+        _json_request(studio_server, "POST", "/api/live/stop", {"session_id": sid_single})
+
+    # 2. Comparison live session with distinct banking modes (equal_bands vs balanced_bands),
+    #    distinct dispatchers (round_robin vs cost_based), and distinct idle policies (stay vs return_to_lobby).
+    st_cmp, started_cmp = _json_request(
+        studio_server,
+        "POST",
+        "/api/live/start",
+        {
+            "num_floors": 20,
+            "num_elevators": 4,
+            "num_banks": 2,
+            "compare": True,
+            "mode": "random",
+            "arrival_rate": 0.0,
+            "seed": 9,
+            "run_a": {
+                "dispatcher": "round_robin",
+                "idle_policy": "stay",
+                "banking_mode": "equal_bands",
+            },
+            "run_b": {
+                "dispatcher": "cost_based",
+                "idle_policy": "return_to_lobby",
+                "banking_mode": "balanced_bands",
+            },
+        },
+    )
+    assert st_cmp == 200
+    sid_cmp = started_cmp["session_id"]
+    try:
+        expected_eq_20 = build_banking_served_floors(
+            "equal_bands", num_floors=20, num_elevators=4, num_banks=2
+        )
+        expected_bal_20 = build_banking_served_floors(
+            "balanced_bands", num_floors=20, num_elevators=4, num_banks=2
+        )
+        assert expected_eq_20 is not None and expected_bal_20 is not None
+        cmp_runs = started_cmp["payload"]["runs"]
+        assert cmp_runs[0]["event_log"]["config"]["served_floors"] == [sorted(s) for s in expected_eq_20]
+        assert cmp_runs[1]["event_log"]["config"]["served_floors"] == [sorted(s) for s in expected_bal_20]
+        assert (
+            cmp_runs[0]["event_log"]["config"]["served_floors"]
+            != cmp_runs[1]["event_log"]["config"]["served_floors"]
+        )
+        assert len(cmp_runs[0]["building_layout"]["banks"]) == 2
+        assert len(cmp_runs[1]["building_layout"]["banks"]) == 2
+        assert cmp_runs[0]["building_layout"]["banks"] != cmp_runs[1]["building_layout"]["banks"]
+
+        live_cmp = studio_server.session_manager.get(sid_cmp)
+        assert live_cmp.session_a.dispatcher.name == "round_robin"
+        assert live_cmp.session_a.idle_policy.name == "stay"
+        assert live_cmp.session_b is not None
+        assert live_cmp.session_b.dispatcher.name == "cost_based"
+        assert live_cmp.session_b.idle_policy.name == "return_to_lobby"
+
+        # Inject 1->10 at tick 0 (car 0 heads up while car 1 stays idle at floor 1), step 5 ticks,
+        # then inject two low-bank trips (1->3, 1->4) at tick 5:
+        #   - round_robin (A) cycles cars 1 then 0 (sending 1->4 to busy car 0);
+        #   - cost_based (B) assigns both to idle car 1;
+        #   - after delivery, return_to_lobby (B) repositions to floor 1 while stay (A) stays put.
+        _, inj0 = _json_request(
+            studio_server, "POST", "/api/live/inject", {"session_id": sid_cmp, "source": 1, "dest": 10}
+        )
+        st_c1, stepped_c1 = _json_request(
+            studio_server, "POST", "/api/live/step", {"session_id": sid_cmp, "steps": 5}
+        )
+        assert st_c1 == 200
+        _, inj1 = _json_request(
+            studio_server, "POST", "/api/live/inject", {"session_id": sid_cmp, "source": 1, "dest": 3}
+        )
+        _, inj2 = _json_request(
+            studio_server, "POST", "/api/live/inject", {"session_id": sid_cmp, "source": 1, "dest": 4}
+        )
+        st_c2, stepped_c2 = _json_request(
+            studio_server, "POST", "/api/live/step", {"session_id": sid_cmp, "steps": 25}
+        )
+        assert st_c2 == 200
+
+        req_t0 = [Request(time=0, id=inj0["injected"][0]["id"], source=1, dest=10)]
+        req_t5 = [
+            Request(time=5, id=inj1["injected"][0]["id"], source=1, dest=3),
+            Request(time=5, id=inj2["injected"][0]["id"], source=1, dest=4),
+        ]
+        frames = [*stepped_c1["frames"], *stepped_c2["frames"]]
+        snaps_a = [f["a"]["snapshot"] for f in frames]
+        snaps_b = [f["b"]["snapshot"] for f in frames]
+        assert snaps_a != snaps_b
+        assert _count_live_repositioning_ticks(frames, "a") == 0
+        assert _count_live_repositioning_ticks(frames, "b") > 0
+
+        # Confirm both A and B trajectories match direct SimulationSession instances exactly.
+        direct_a = SimulationSession(
+            SimulationConfig(num_floors=20, num_elevators=4, served_floors=expected_eq_20),
+            resolve_dispatcher("round_robin"),
+            resolve_idle_policy("stay"),
+        )
+        direct_b = SimulationSession(
+            SimulationConfig(num_floors=20, num_elevators=4, served_floors=expected_bal_20),
+            resolve_dispatcher("cost_based"),
+            resolve_idle_policy("return_to_lobby"),
+        )
+        expected_snaps_a = [
+            direct_a.step(req_t0 if t == 0 else (req_t5 if t == 5 else ())).to_dict()["snapshot"]
+            for t in range(30)
+        ]
+        expected_snaps_b = [
+            direct_b.step(req_t0 if t == 0 else (req_t5 if t == 5 else ())).to_dict()["snapshot"]
+            for t in range(30)
+        ]
+        assert snaps_a == expected_snaps_a
+        assert snaps_b == expected_snaps_b
+
+        # Verify dispatcher difference isolated from idle_policy at tick 5 assignments:
+        # round_robin (A) splits across cars {0, 1}; cost_based (B) assigns both to idle car {1}.
+        ev5_a = {
+            ev["passenger_id"]: ev["elevator_id"]
+            for ev in frames[5]["a"]["events"]
+            if ev["event_type"] == "assigned"
+        }
+        ev5_b = {
+            ev["passenger_id"]: ev["elevator_id"]
+            for ev in frames[5]["b"]["events"]
+            if ev["event_type"] == "assigned"
+        }
+        assert len(set(ev5_a.values())) == 2
+        assert len(set(ev5_b.values())) == 1
+    finally:
+        _json_request(studio_server, "POST", "/api/live/stop", {"session_id": sid_cmp})
 
 
 def test_session_manager_ttl_and_capacity_eviction() -> None:
