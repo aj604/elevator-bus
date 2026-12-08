@@ -174,3 +174,243 @@ def test_hostile_and_degenerate_csv_inputs(
     assert gap_summary.total_ticks > 2000
     assert EventLog.from_json(gap_log.to_json()).ticks == gap_log.ticks
     assert 'data-viewer-mode="single"' in render_viewer_html(gap_log)
+
+
+def test_single_cli_workload_and_banking_flags(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from elevator_bus import EventLog, compute_summary
+
+    # 1. Single-run CLI with --workload, --seed, --num-requests, --duration, --banking-mode, --num-banks.
+    out_dir = tmp_path / "wl_out"
+    log_path = tmp_path / "wl.json"
+    viewer_path = tmp_path / "wl.html"
+    rc = cli_main(
+        [
+            "--workload",
+            "up_peak",
+            "--seed",
+            "7",
+            "--num-requests",
+            "12",
+            "--duration",
+            "30",
+            "--elevators",
+            "4",
+            "--banking-mode",
+            "balanced_bands",
+            "--num-banks",
+            "2",
+            "--dispatcher",
+            "cost_based",
+            "--output-dir",
+            str(out_dir),
+            "--event-log-out",
+            str(log_path),
+            "--viewer-out",
+            str(viewer_path),
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Passengers served: 12 | Rejected rows: 0" in out
+    assert viewer_path.is_file()
+    log = EventLog.from_json(log_path.read_text(encoding="utf-8"))
+    assert log.config.num_floors == 12  # up_peak preset default
+    assert len(set(log.config.resolved_served_floors())) == 2
+    assert compute_summary(log).total_passengers == 12
+
+    # Same seed produces identical run.
+    log2_path = tmp_path / "wl2.json"
+    assert (
+        cli_main(
+            [
+                "--workload",
+                "up_peak",
+                "--seed",
+                "7",
+                "--num-requests",
+                "12",
+                "--duration",
+                "30",
+                "--elevators",
+                "4",
+                "--banking-mode",
+                "balanced_bands",
+                "--num-banks",
+                "2",
+                "--dispatcher",
+                "cost_based",
+                "--output-dir",
+                str(tmp_path / "wl_out2"),
+                "--event-log-out",
+                str(log2_path),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert EventLog.from_json(log2_path.read_text(encoding="utf-8")) == log
+
+    # tall_building_stress defaults to 60 floors when --floors is omitted.
+    tall_log_path = tmp_path / "tall.json"
+    assert (
+        cli_main(
+            [
+                "--workload",
+                "tall_building_stress",
+                "--num-requests",
+                "6",
+                "--duration",
+                "20",
+                "--output-dir",
+                str(tmp_path / "tall_out"),
+                "--event-log-out",
+                str(tall_log_path),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert EventLog.from_json(tall_log_path.read_text(encoding="utf-8")).config.num_floors == 60
+
+    # 2. Validation and mutual-exclusivity errors.
+    csv_path = tmp_path / "reqs.csv"
+    csv_path.write_text(SAMPLE, encoding="utf-8")
+    error_cases = [
+        ([], "requests_csv"),
+        ([str(csv_path), "--workload", "up_peak"], "cannot pass both"),
+        ([str(csv_path), "--seed", "1"], "require --workload"),
+        ([str(csv_path), "--num-requests", "5"], "require --workload"),
+        ([str(csv_path), "--duration", "20"], "require --workload"),
+        ([str(csv_path), "--num-banks", "2"], "requires --banking-mode"),
+        (
+            [str(csv_path), "--served-floors", "1-5;1,6-10", "--banking-mode", "equal_bands"],
+            "cannot combine --served-floors with --banking-mode",
+        ),
+        (
+            ["--workload", "up_peak", "--elevators", "2", "--banking-mode", "equal_bands", "--num-banks", "4"],
+            "num_banks",
+        ),
+    ]
+    for argv, expected in error_cases:
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(argv)
+        assert exc_info.value.code == 2
+        err = capsys.readouterr().err
+        assert expected in err and "Traceback" not in err
+
+
+def test_compare_cli_viewer_out_compare_pair_and_collision_guards(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from elevator_bus.viewer import extract_viewer_payload
+
+    csv_path = tmp_path / "reqs.csv"
+    csv_path.write_text(SAMPLE, encoding="utf-8")
+
+    # 1. Default pair picks first and last comparison runs.
+    cmp_out = tmp_path / "cmp_default"
+    viewer_default = tmp_path / "cmp_default.html"
+    rc = cli_main(
+        [
+            "compare",
+            "--workload",
+            "up_peak",
+            "--seed",
+            "3",
+            "--num-requests",
+            "10",
+            "--duration",
+            "20",
+            "--dispatchers",
+            "round_robin,nearest_car,cost_based",
+            "--output-dir",
+            str(cmp_out),
+            "--viewer-out",
+            str(viewer_default),
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+    assert viewer_default.is_file()
+    payload = extract_viewer_payload(viewer_default.read_text(encoding="utf-8"))
+    assert payload["mode"] == "comparison"
+    assert [r["label"] for r in payload["runs"]] == ["round_robin", "cost_based"]
+
+    # 2. Explicit --compare-pair works even when a label contains a comma inside parentheses.
+    cmp_pair_out = tmp_path / "cmp_pair"
+    viewer_pair = tmp_path / "cmp_pair.html"
+    rc = cli_main(
+        [
+            "compare",
+            str(csv_path),
+            "--floors",
+            "6",
+            "--dispatchers",
+            "round_robin,fair_cost",
+            "--fairness-weights",
+            "0,2",
+            "--fairness-exponent",
+            "3",
+            "--output-dir",
+            str(cmp_pair_out),
+            "--viewer-out",
+            str(viewer_pair),
+            "--compare-pair",
+            "round_robin,fair_cost(w=2,a=3)",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+    pair_payload = extract_viewer_payload(viewer_pair.read_text(encoding="utf-8"))
+    assert [r["label"] for r in pair_payload["runs"]] == ["round_robin", "fair_cost(w=2,a=3)"]
+
+    # 3. Validation errors and collision guards prevent writing any outputs.
+    guard_out = tmp_path / "guard_out"
+    error_cases = [
+        (
+            ["compare", str(csv_path), "--dispatchers", "round_robin,cost_based", "--compare-pair", "round_robin,cost_based"],
+            "--compare-pair requires --viewer-out",
+        ),
+        (
+            ["compare", str(csv_path), "--dispatchers", "round_robin", "--output-dir", str(guard_out), "--viewer-out", str(tmp_path / "v.html")],
+            "at least 2 comparison runs",
+        ),
+        (
+            ["compare", str(csv_path), "--dispatchers", "round_robin,cost_based", "--output-dir", str(guard_out), "--viewer-out", str(tmp_path / "v.html"), "--compare-pair", "only_one"],
+            "expected 'labelA,labelB'",
+        ),
+        (
+            ["compare", str(csv_path), "--dispatchers", "round_robin,cost_based", "--output-dir", str(guard_out), "--viewer-out", str(tmp_path / "v.html"), "--compare-pair", "round_robin,missing_lbl"],
+            "unknown --compare-pair label",
+        ),
+        (
+            ["compare", str(csv_path), "--dispatchers", "round_robin,cost_based", "--output-dir", str(guard_out), "--viewer-out", str(tmp_path / "v.html"), "--compare-pair", "round_robin,round_robin"],
+            "must be distinct",
+        ),
+        (
+            ["compare", str(csv_path), "--dispatchers", "round_robin,cost_based", "--output-dir", str(guard_out), "--viewer-out", str(csv_path)],
+            "would overwrite input file",
+        ),
+        (
+            ["compare", str(csv_path), "--dispatchers", "round_robin,cost_based", "--output-dir", str(guard_out), "--viewer-out", str(guard_out / "comparison.txt")],
+            "collides",
+        ),
+        (
+            ["compare", str(csv_path), "--dispatchers", "round_robin,cost_based", "--output-dir", str(guard_out), "--viewer-out", str(guard_out / "ROUND_ROBIN.JSON")],
+            "collides",
+        ),
+        (
+            ["compare", str(csv_path), "--dispatchers", "round_robin,cost_based", "--output-dir", str(guard_out), "--viewer-out", str(guard_out)],
+            "cannot match output directory",
+        ),
+    ]
+    for argv, expected in error_cases:
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(argv)
+        assert exc_info.value.code == 2
+        err = capsys.readouterr().err
+        assert expected in err and "Traceback" not in err
+        assert not guard_out.exists()
+        assert csv_path.read_text(encoding="utf-8") == SAMPLE
