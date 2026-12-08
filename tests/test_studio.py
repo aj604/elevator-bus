@@ -220,6 +220,19 @@ def test_simulate_endpoint_seeded_and_csv(studio_server: StudioHTTPServer) -> No
     assert "--banking-mode balanced_bands" in resp["cli_command"]
     assert "--door-open-ticks 0" in resp["cli_command"]
 
+    # Verify fair_cost tuning actually configures the dispatcher instance (not only response metadata).
+    from elevator_bus.studio import _RunSpec
+
+    tuned = _RunSpec(
+        dispatcher="fair_cost",
+        idle_policy="stay",
+        banking_mode="unbanded",
+        fairness_weight=3.25,
+        fairness_exponent=3.0,
+    ).resolve_dispatcher_instance()
+    assert getattr(tuned, "fairness_weight", None) == pytest.approx(3.25)
+    assert getattr(tuned, "fairness_exponent", None) == pytest.approx(3.0)
+
     # Pasted CSV with 2 valid rows + 1 invalid row (dest out of range).
     csv_text = "time,id,source,dest\n0,p1,1,6\n2,p2,5,1\n3,bad,1,99\n"
     csv_status, csv_resp = _json_request(
@@ -756,6 +769,15 @@ def test_studio_cli_parsing_and_run_wiring(
     opened_urls: list[str] = []
     monkeypatch.setattr("elevator_bus.studio.webbrowser.open", lambda url: opened_urls.append(url))
 
+    timer_calls: list[tuple[float, Any]] = []
+    real_timer = threading.Timer
+
+    def _spy_timer(interval: float, fn: Any, args: Any = None, kwargs: Any = None) -> threading.Timer:
+        timer_calls.append((interval, args))
+        return real_timer(interval, fn, args=args, kwargs=kwargs)
+
+    monkeypatch.setattr("elevator_bus.studio.threading.Timer", _spy_timer)
+
     served_urls: list[str] = []
 
     def _fake_serve_forever(self: StudioHTTPServer) -> None:
@@ -772,12 +794,14 @@ def test_studio_cli_parsing_and_run_wiring(
     assert served_urls[0].startswith("http://127.0.0.1:")
     assert served_urls[0] in out
     assert opened_urls == []
+    assert timer_calls == []
 
-    # Without --no-open, run_studio schedules browser open without error and cancels cleanly on quick exit.
+    # Without --no-open, run_studio schedules browser open and cancels cleanly on quick exit.
     rc2 = run_studio(port=0, open_browser=True)
     assert rc2 == 0
     out2 = capsys.readouterr().out
     assert "http://127.0.0.1:" in out2
+    assert len(timer_calls) == 1
 
 
 def test_render_studio_html_has_no_unsafe_inline_tokens() -> None:

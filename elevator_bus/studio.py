@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import html as html_lib
 import io
 import json
 import math
@@ -60,8 +59,6 @@ from elevator_bus.strategies import (
 from elevator_bus.viewer import (
     _ASSETS_DIR,
     _assert_safe_inline_js,
-    _escape_inline_json,
-    _load_inlined_assets,
     build_multi_comparison_viewer_payload,
     build_viewer_payload,
     compute_building_layout,
@@ -1455,313 +1452,24 @@ def _load_studio_assets() -> tuple[str, str]:
 
 
 @lru_cache(maxsize=1)
-def _default_bootstrap_payload() -> dict[str, Any]:
+def _default_bootstrap_log() -> Any:
     cfg = SimulationConfig(num_floors=12, num_elevators=4, capacity=8)
     reqs = generate_workload("up_peak", num_floors=12, num_requests=20, duration=40, seed=0)
-    log = run_simulation(
+    return run_simulation(
         reqs,
         config=cfg,
         dispatcher=resolve_dispatcher("cost_based"),
         idle_policy=resolve_idle_policy("stay"),
     )
-    return build_viewer_payload(log, banking_mode="unbanded")
 
 
-def render_studio_html(
-    initial_payload: dict[str, Any] | None = None,
-    *,
-    title: str = "elevator-bus · Interactive Launchpad Studio",
-) -> str:
-    """Render the interactive Launchpad / Studio HTML page reusing the offline 3D viewer."""
-    payload = _default_bootstrap_payload() if initial_payload is None else initial_payload
-    payload_json = _escape_inline_json(
-        json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-    )
-    three_iife, orbit_iife, viewer_css, analytics_js, viewer_js = _load_inlined_assets()
-    studio_css, studio_js = _load_studio_assets()
-    safe_title = html_lib.escape(title)
+_STUDIO_TOGGLE_BUTTON_HTML = (
+    '\n        <button type="button" id="btn-studio-toggle" '
+    'class="btn btn-studio-toggle active" aria-expanded="true" '
+    'title="Toggle Launchpad Controls (L)">☰ Launchpad</button>'
+)
 
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{safe_title}</title>
-  <style>
-{viewer_css}
-  </style>
-  <style>
-{studio_css}
-  </style>
-</head>
-<body class="studio-body">
-  <div id="app" data-view-mode="split" data-viewer-mode="single">
-    <header id="topbar">
-      <div class="brand-group">
-        <button type="button" id="btn-studio-toggle" class="btn btn-studio-toggle active" aria-expanded="true" title="Toggle Launchpad Controls (L)">☰ Launchpad</button>
-        <span class="brand-title">elevator-bus</span>
-        <span class="brand-tag" id="brand-mode-tag">Split View</span>
-        <div class="meta-pills" id="meta-pills">
-          <span class="pill"><span class="pill-label">Dispatcher</span><span id="meta-dispatcher"></span></span>
-          <span class="pill"><span class="pill-label">Idle</span><span id="meta-idle"></span></span>
-          <span class="pill"><span class="pill-label">Banking</span><span id="meta-banking"></span></span>
-          <span class="pill"><span class="pill-label">Building</span><span id="meta-building"></span></span>
-          <span class="pill"><span class="pill-label">Dwell</span><span id="meta-dwell"></span></span>
-          <span class="pill pill-rejected collapsed" id="meta-rejected-pill"><span class="pill-label">Rejected</span><span id="meta-rejected">0</span></span>
-          <span class="pill pill-live collapsed" id="perpetual-badge"><span class="live-dot"></span><span id="perpetual-counter-text">LIVE</span></span>
-        </div>
-      </div>
-
-      <div id="bank-pills" class="bank-pills"></div>
-
-      <div class="topbar-right">
-        <div id="view-switcher" class="view-switcher" role="tablist" aria-label="Viewer layout mode">
-          <button type="button" id="btn-view-3d" class="view-tab" data-view-mode="3d" role="tab" aria-selected="false" title="Full 3D building view (1)">3D View</button>
-          <button type="button" id="btn-view-split" class="view-tab active" data-view-mode="split" role="tab" aria-selected="true" title="3D building + live analytical panel (2)">Split</button>
-          <button type="button" id="btn-view-dashboard" class="view-tab" data-view-mode="dashboard" role="tab" aria-selected="false" title="Full-viewport 2D mission-control dashboard (3)">2D Dashboard</button>
-        </div>
-
-        <div class="mode-actions" id="mode-actions-3d">
-          <button type="button" id="btn-toggle-controls" class="btn" title="Toggle 3D Camera Pins &amp; Roster drawer">3D Controls</button>
-          <button type="button" id="btn-dest-mode" class="btn" title="Cycle 3D destination overlays: Auto / All / Focus / Off (D)">Dest: Auto</button>
-          <button type="button" id="btn-morph" class="btn btn-accent" title="Morph between 3D Core and Flat Wall (M)">Morph → Flat Wall (M)</button>
-          <button type="button" id="btn-toggle-ortho" class="btn" title="Switch Perspective / Orthographic projection">View: 3D Persp</button>
-          <button type="button" id="btn-cutaway" class="btn" title="Toggle Cutaway vs Ghost Dim when isolating a bank">Isolate: Ghost Dim</button>
-        </div>
-      </div>
-    </header>
-
-    <aside id="floor-rail" aria-label="Floor queue heatmap">
-      <div class="rail-title">Floors</div>
-      <canvas id="floor-heat-canvas"></canvas>
-      <div id="floor-hover-tip">Click<br>floor</div>
-    </aside>
-
-    <main id="stage">
-      <div id="viewport"></div>
-      <div id="webgl-fallback" class="collapsed"></div>
-
-      <div id="selected-car-pill">
-        <div class="sel-car-main">
-          <span id="selected-car-text">E0</span>
-          <span id="selected-car-stops" class="sel-car-stops collapsed"></span>
-        </div>
-        <button type="button" id="btn-follow-car" class="btn btn-sm">Follow</button>
-        <button type="button" id="btn-clear-car" class="btn btn-sm" title="Clear selection">×</button>
-      </div>
-    </main>
-
-    <aside id="hud-sidebar">
-      <section class="hud-card">
-        <div class="section-header">
-          <span class="section-title">Camera Pins</span>
-          <button type="button" id="btn-add-pin" class="btn btn-toggle btn-primary" title="Save current camera viewpoint as a reusable pin">+ Pin View</button>
-        </div>
-        <div id="preset-pins" class="pin-grid">
-          <button type="button" id="btn-cam-iso" class="btn pin-btn" title="Full building overview (R)">Full Tower</button>
-          <button type="button" id="btn-cam-front" class="btn pin-btn" title="Straight-on elevation">Front</button>
-          <button type="button" id="btn-cam-lobby" class="btn pin-btn" title="Ground floor lobby (F1)">Lobby F1</button>
-          <button type="button" id="btn-cam-mid" class="btn pin-btn" title="Mid-tower floors">Mid-Tower</button>
-          <button type="button" id="btn-cam-sky" class="btn pin-btn" title="Upper floors &amp; penthouse">Sky / Roof</button>
-          <button type="button" id="btn-cam-top" class="btn pin-btn" title="Overhead core plan">Top Plan</button>
-          <button type="button" id="btn-cam-corridor" class="btn pin-btn" title="Step inside active bank corridor">Inside Bay</button>
-          <button type="button" id="btn-cam-hotspot" class="btn pin-btn btn-hotspot" title="Fly to floor with worst live queue (H)">Hotspot</button>
-        </div>
-        <div id="custom-pins" class="custom-pins collapsed"></div>
-      </section>
-
-      <section class="hud-card">
-        <div class="section-header">
-          <span class="section-title" id="roster-title">Elevators</span>
-          <span class="section-hint" id="roster-hint">Click to follow</span>
-        </div>
-        <div id="bank-list"></div>
-        <div id="car-roster"></div>
-      </section>
-
-      <section class="hud-card">
-        <div class="section-header">
-          <span class="section-title">Legend</span>
-          <button type="button" id="btn-toggle-legend" class="btn btn-toggle">Hide</button>
-        </div>
-        <div id="legend-body" class="legend-group">
-          <div>
-            <div class="legend-bar legend-load-bar"></div>
-            <div class="legend-labels"><span>Car Load 0%</span><span>50%</span><span>100%</span></div>
-          </div>
-          <div>
-            <div class="legend-bar legend-wait-bar"></div>
-            <div class="legend-labels"><span>Fresh Wait</span><span>Urgent</span><span>Long Wait → Red</span></div>
-          </div>
-          <div class="legend-items">
-            <span class="legend-item"><span class="legend-dot" style="background:#64748b"></span>IDLE</span>
-            <span class="legend-item"><span class="legend-dot" style="background:#a855f7"></span>REPOS</span>
-            <span class="legend-item"><span class="legend-dot" style="background:#06b6d4"></span>MOVING</span>
-            <span class="legend-item"><span class="legend-dot" style="background:#f59e0b"></span>OPENING</span>
-            <span class="legend-item"><span class="legend-dot" style="background:#38bdf8"></span>ALIGHTING</span>
-            <span class="legend-item"><span class="legend-dot" style="background:#10b981"></span>BOARDING</span>
-            <span class="legend-item"><span class="legend-dot" style="background:#fb923c"></span>CLOSING</span>
-          </div>
-        </div>
-      </section>
-
-      <div id="stage-hint">Drag to orbit/pan · Scroll to zoom · L launchpad · 1/2/3 view · D dest · M morph · H hotspot · R reset</div>
-    </aside>
-
-    <section id="analytics-workspace" data-split-table="banks" aria-label="Live analytical overlay">
-      <section id="kpi-strip" aria-label="Live KPI summary">
-        <div class="kpi-card">
-          <div class="kpi-label">Avg Wait</div>
-          <div class="kpi-main"><span class="kpi-val" id="kpi-avg-wait">—</span></div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">P95 Wait</div>
-          <div class="kpi-main"><span class="kpi-val" id="kpi-p95-wait">—</span></div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Max Wait</div>
-          <div class="kpi-main"><span class="kpi-val" id="kpi-max-wait">0t</span></div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Avg Total</div>
-          <div class="kpi-main"><span class="kpi-val" id="kpi-avg-total">—</span><span class="kpi-sub" id="kpi-p95-total">p95 —</span></div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Delivered</div>
-          <div class="kpi-main"><span class="kpi-val ok" id="kpi-done">0/0</span><span class="kpi-sub" id="kpi-done-pct">—</span></div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Active Queue</div>
-          <div class="kpi-main"><span class="kpi-val warn" id="kpi-queue">0</span><span class="kpi-sub" id="kpi-riding">0 riding</span></div>
-        </div>
-        <div class="kpi-card kpi-card-wide">
-          <div class="kpi-label">Missed / Idle</div>
-          <div class="kpi-main"><span class="kpi-val ok" id="kpi-missed">0</span><span class="kpi-sub" id="kpi-idle">0% idle</span></div>
-        </div>
-      </section>
-
-      <div id="dash-grid">
-        <section id="panel-matrix" class="a-panel">
-          <div class="a-panel-head">
-            <span class="a-panel-title">Live 2D Shaft × Floor Matrix</span>
-            <span class="a-panel-sub">Click bank header or car</span>
-          </div>
-          <div class="a-panel-body no-pad">
-            <canvas id="matrix-canvas" class="chart-canvas"></canvas>
-          </div>
-        </section>
-
-        <section id="panel-timespace" class="a-panel">
-          <div class="a-panel-head">
-            <span class="a-panel-title">Time–Space Trajectories</span>
-            <span class="a-panel-sub" id="ts-sub">Drag to scrub</span>
-          </div>
-          <div class="a-panel-body">
-            <canvas id="ts-canvas" class="chart-canvas"></canvas>
-          </div>
-        </section>
-
-        <div id="panel-bottom-mid">
-          <section id="panel-hist" class="a-panel">
-            <div class="a-panel-head">
-              <span class="a-panel-title">Distribution</span>
-              <div class="seg-tabs">
-                <button type="button" id="tab-wait" class="seg-btn active">Wait</button>
-                <button type="button" id="tab-total" class="seg-btn">Total</button>
-              </div>
-            </div>
-            <div class="a-panel-body">
-              <canvas id="hist-canvas" class="chart-canvas"></canvas>
-            </div>
-          </section>
-
-          <section id="panel-trend" class="a-panel">
-            <div class="a-panel-head">
-              <span class="a-panel-title">Queue &amp; Fleet Util</span>
-              <span class="a-panel-sub">Drag to scrub</span>
-            </div>
-            <div class="a-panel-body">
-              <canvas id="trend-canvas" class="chart-canvas"></canvas>
-            </div>
-          </section>
-        </div>
-
-        <div id="split-table-switcher" class="split-table-bar">
-          <div class="seg-tabs">
-            <button type="button" id="split-tab-banks" class="seg-btn active">Bank Performance</button>
-            <button type="button" id="split-tab-worst" class="seg-btn">Longest Waits (Live)</button>
-          </div>
-          <span class="a-panel-sub">Click row to filter / select</span>
-        </div>
-
-        <section id="panel-banks" class="a-panel">
-          <div class="a-panel-head">
-            <span class="a-panel-title">Bank Performance</span>
-            <span class="a-panel-sub">Click row to filter</span>
-          </div>
-          <div class="a-panel-body no-pad table-wrap">
-            <table class="a-table">
-              <thead>
-                <tr><th>Bank</th><th>Load</th><th>Q</th><th>Avg W</th><th>Max W</th><th>Miss</th><th>Idle</th></tr>
-              </thead>
-              <tbody id="bank-table-body"></tbody>
-            </table>
-          </div>
-        </section>
-
-        <section id="panel-worst" class="a-panel">
-          <div class="a-panel-head">
-            <span class="a-panel-title">Longest Waits (Live)</span>
-            <span class="a-panel-sub">Click to highlight car</span>
-          </div>
-          <div class="a-panel-body no-pad table-wrap">
-            <table class="a-table">
-              <thead>
-                <tr><th>Pax</th><th>Trip</th><th>Car</th><th>Wait</th><th>State</th></tr>
-              </thead>
-              <tbody id="worst-table-body"></tbody>
-            </table>
-          </div>
-        </section>
-      </div>
-    </section>
-
-    <footer id="hud-playback">
-      <div class="transport-group">
-        <button type="button" id="btn-step-back" class="btn btn-icon" title="Previous tick (Left Arrow)">-1</button>
-        <button type="button" id="btn-play" class="btn btn-primary" title="Play / Pause (Space)">Pause</button>
-        <button type="button" id="btn-step-fwd" class="btn btn-icon" title="Next tick (Right Arrow)">+1</button>
-      </div>
-
-      <div class="scrubber-group">
-        <input type="range" id="scrubber" min="0" max="0" step="0.05" value="0" aria-label="Simulation tick scrubber">
-        <span id="tick-readout">Tick 0 / 0</span>
-      </div>
-
-      <div class="speed-group">
-        <label class="speed-label" for="speed-select">Speed</label>
-        <select id="speed-select" aria-label="Playback speed (ticks per second)">
-          <option value="0.5">0.5 t/s</option>
-          <option value="1">1 t/s</option>
-          <option value="2" selected>2 t/s</option>
-          <option value="4">4 t/s</option>
-          <option value="8">8 t/s</option>
-          <option value="16">16 t/s</option>
-          <option value="32">32 t/s</option>
-        </select>
-      </div>
-
-      <div class="live-counts">
-        <span>Wait <strong id="count-waiting">0</strong></span>
-        <span>Ride <strong id="count-onboard">0</strong></span>
-        <span>Done <strong id="count-delivered">0/0</strong></span>
-      </div>
-
-      <span id="fps-chip">60 FPS</span>
-    </footer>
-  </div>
-
-  <!-- Collapsible Studio Launchpad Drawer -->
+_STUDIO_DRAWER_HTML = """  <!-- Collapsible Studio Launchpad Drawer -->
   <aside id="studio-drawer" class="studio-drawer" aria-label="Studio Launchpad Controls">
     <div class="studio-drawer-head">
       <div class="studio-drawer-title-group">
@@ -1962,28 +1670,34 @@ def render_studio_html(
       </section>
     </div>
   </aside>
-
-  <div id="analytics-hover-tip"></div>
-  <div id="pax-hover-tip"></div>
-  <script id="elevator-bus-data" type="application/json">{payload_json}</script>
-  <script>
-{three_iife}
-  </script>
-  <script>
-{orbit_iife}
-  </script>
-  <script>
-{analytics_js}
-  </script>
-  <script>
-{viewer_js}
-  </script>
-  <script>
-{studio_js}
-  </script>
-</body>
-</html>
 """
+
+
+def render_studio_html(
+    *,
+    title: str = "elevator-bus · Interactive Launchpad Studio",
+) -> str:
+    """Render the interactive Launchpad / Studio HTML page reusing the offline 3D viewer."""
+    base_html = render_viewer_html(
+        _default_bootstrap_log(),
+        title=title,
+        banking_mode="unbanded",
+    )
+    studio_css, studio_js = _load_studio_assets()
+
+    html = base_html.replace("</head>", f"  <style>\n{studio_css}\n  </style>\n</head>", 1)
+    html = html.replace(
+        '<div class="brand-group">',
+        f'<div class="brand-group">{_STUDIO_TOGGLE_BUTTON_HTML}',
+        1,
+    )
+    html = html.replace(
+        '  <div id="analytics-hover-tip"></div>',
+        f'{_STUDIO_DRAWER_HTML}\n  <div id="analytics-hover-tip"></div>',
+        1,
+    )
+    html = html.replace("</body>", f"  <script>\n{studio_js}\n  </script>\n</body>", 1)
+    return html
 
 
 class StudioHTTPServer(ThreadingHTTPServer):
