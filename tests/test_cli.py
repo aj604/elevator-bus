@@ -277,19 +277,20 @@ def test_single_cli_workload_and_banking_flags(
     # 2. Validation and mutual-exclusivity errors.
     csv_path = tmp_path / "reqs.csv"
     csv_path.write_text(SAMPLE, encoding="utf-8")
+    err_out = tmp_path / "err_out"
     error_cases = [
-        ([], "requests_csv"),
-        ([str(csv_path), "--workload", "up_peak"], "cannot pass both"),
-        ([str(csv_path), "--seed", "1"], "require --workload"),
-        ([str(csv_path), "--num-requests", "5"], "require --workload"),
-        ([str(csv_path), "--duration", "20"], "require --workload"),
-        ([str(csv_path), "--num-banks", "2"], "requires --banking-mode"),
+        (["--output-dir", str(err_out)], "requests_csv"),
+        ([str(csv_path), "--workload", "up_peak", "--output-dir", str(err_out)], "cannot pass both"),
+        ([str(csv_path), "--seed", "1", "--output-dir", str(err_out)], "require --workload"),
+        ([str(csv_path), "--num-requests", "5", "--output-dir", str(err_out)], "require --workload"),
+        ([str(csv_path), "--duration", "20", "--output-dir", str(err_out)], "require --workload"),
+        ([str(csv_path), "--num-banks", "2", "--output-dir", str(err_out)], "requires --banking-mode"),
         (
-            [str(csv_path), "--served-floors", "1-5;1,6-10", "--banking-mode", "equal_bands"],
+            [str(csv_path), "--served-floors", "1-5;1,6-10", "--banking-mode", "equal_bands", "--output-dir", str(err_out)],
             "cannot combine --served-floors with --banking-mode",
         ),
         (
-            ["--workload", "up_peak", "--elevators", "2", "--banking-mode", "equal_bands", "--num-banks", "4"],
+            ["--workload", "up_peak", "--elevators", "2", "--banking-mode", "equal_bands", "--num-banks", "4", "--output-dir", str(err_out)],
             "num_banks",
         ),
     ]
@@ -299,6 +300,7 @@ def test_single_cli_workload_and_banking_flags(
         assert exc_info.value.code == 2
         err = capsys.readouterr().err
         assert expected in err and "Traceback" not in err
+        assert not err_out.exists()
 
 
 def test_compare_cli_viewer_out_compare_pair_and_collision_guards(
@@ -370,7 +372,7 @@ def test_compare_cli_viewer_out_compare_pair_and_collision_guards(
     guard_out = tmp_path / "guard_out"
     error_cases = [
         (
-            ["compare", str(csv_path), "--dispatchers", "round_robin,cost_based", "--compare-pair", "round_robin,cost_based"],
+            ["compare", str(csv_path), "--dispatchers", "round_robin,cost_based", "--output-dir", str(guard_out), "--compare-pair", "round_robin,cost_based"],
             "--compare-pair requires --viewer-out",
         ),
         (
