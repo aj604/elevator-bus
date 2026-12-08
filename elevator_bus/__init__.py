@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -27,6 +28,7 @@ from elevator_bus.engine import (
     InvalidAssignmentError,
     SimulationSession,
     TickStepResult,
+    infer_num_floors,
     run_simulation,
 )
 from elevator_bus.idle_policies import (
@@ -137,7 +139,19 @@ def simulate(
     idle_policy: IdlePolicy | str | None = None,
     config: SimulationConfig | None = None,
 ) -> EventLog:
-    """Run an elevator simulation on a plain list of requests with sensible defaults."""
+    """Run an elevator simulation on a plain list of requests with sensible defaults.
+
+    When neither `num_floors` nor `config` is given, the building is sized to the
+    highest floor the requests reference (at least the default floor count).
+    """
+    if num_floors is None and config is None:
+        # Buffer the rows to size the building before the run. Mutable rows are
+        # copied as they are consumed, so an iterator that reuses one row object
+        # still yields distinct requests.
+        requests = [
+            copy.copy(row) if isinstance(row, (Mapping, list)) else row for row in requests
+        ]
+        num_floors = infer_num_floors(requests, minimum=SimulationConfig().num_floors)
     # Unset (None) parameters are dropped so the dataclass defaults apply.
     timing_kwargs = _given(
         door_open_ticks=door_open_ticks,

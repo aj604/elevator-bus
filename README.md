@@ -3,7 +3,7 @@
 A deterministic, discrete-time **destination-dispatch elevator system simulator** in pure Python — with pluggable scheduling algorithms, adaptive idle staging, RTT-balanced express banking, offline Three.js 3D/2D replays, and a zero-dependency local interactive **Studio** web app.
 
 - **Zero runtime dependencies:** Simulation engine, CSV/summary outputs, comparison runner, offline 3D HTML viewer generator (with vendored Three.js), and local Studio server all run on the **Python 3.11+ standard library only** (`pytest>=8.0` is used only for the test suite).
-- **Full transparency:** Every physical rule, stop-timing phase, dispatch contract, and validation invariant is documented below and enforced by 390 automated tests, including a 360-cell deterministic invariant fuzz matrix.
+- **Full transparency:** Every physical rule, stop-timing phase, dispatch contract, and validation invariant is documented below and enforced by 393 automated tests, including a 360-cell deterministic invariant fuzz matrix.
 
 ---
 
@@ -56,7 +56,7 @@ Run a simulation and write `positions.csv`, `summary.txt`, and an offline 3D rep
 
 ```bash
 python3 -m elevator_bus examples/sample.csv \
-  --floors 60 --elevators 4 \
+  --floors 60 --elevators 4 --dispatcher cost_based \
   --output-dir out/sample \
   --viewer-out out/sample/replay.html
 ```
@@ -64,7 +64,7 @@ python3 -m elevator_bus examples/sample.csv \
 Output printed to stdout (and written to `out/sample/summary.txt`):
 
 ```text
-Dispatcher: round_robin | Idle Policy: stay
+Dispatcher: cost_based | Idle Policy: stay
 Passengers served: 3 | Rejected rows: 0 | Ticks simulated: 56 | Missed pickups: 0
   Wait time:   min=2.0  avg=8.33  median=2.0  p95=19.1  max=21.0
   Travel time: min=22.0  avg=38.00  median=39.0  p95=51.6  max=53.0
@@ -75,6 +75,8 @@ Per-elevator stats:
   Elevator 2: carried=1  peak_load=1  idle_ticks=12  idle_share=21.4%
   Elevator 3: carried=0  peak_load=0  idle_ticks=56  idle_share=100.0%
 ```
+
+Every flag is optional: `python3 -m elevator_bus examples/sample.csv` also serves all 3 passengers. When `--floors` is omitted for a CSV, the building is sized to the highest floor the CSV references (at least `10`, ignoring rows that would be rejected anyway, such as a floor above `200`) and, whenever that raises the count above `10`, a `note:` line on stderr reports the inferred value.
 
 #### `positions.csv` output format
 
@@ -175,7 +177,7 @@ python3 -m elevator_bus examples/morning_rush.csv --floors 10 --elevators 2 \
 
 Key flags:
 - **Workloads:** `--workload {up_peak,down_peak,midday_interfloor,tall_building_stress}`, `--seed INT` (default `0`), `--num-requests INT`, `--duration INT`.
-- **Building & dwell:** `--floors INT` (default `10` for CSV; `12` for standard workloads; `60` for `tall_building_stress`), `--elevators INT` (default `2`), `--capacity INT` (default `8`), `--door-open-ticks INT` (default `1`), `--transfer-ticks INT` (default `1`), `--door-close-ticks INT` (default `1`), `--starting-floors "1,1,..."`.
+- **Building & dwell:** `--floors INT` (default for CSV: the highest floor referenced, at least `10`; `12` for standard workloads; `60` for `tall_building_stress`), `--elevators INT` (default `2`), `--capacity INT` (default `8`), `--door-open-ticks INT` (default `1`), `--transfer-ticks INT` (default `1`), `--door-close-ticks INT` (default `1`), `--starting-floors "1,1,..."`.
 - **Banking:** `--banking-mode {unbanded,equal_bands,balanced_bands}` with optional `--num-banks INT`, or manual `--served-floors "1-5;1,6-10"`.
 - **Strategies:** `--dispatcher {cost_based,fair_cost,nearest_car,round_robin,zone_based}` (default `round_robin`), `--fairness-weight FLOAT` & `--fairness-exponent FLOAT` (with `--dispatcher fair_cost`), `--idle-policy {adaptive,return_to_lobby,spread,stay}` (default `stay`), `--idle-prior-weights "1:4,6:2"` (or JSON `'{"1": 4, "6": 2}'`).
 - **Outputs:** `--output-dir DIR`, `--positions-out PATH`, `--summary-out PATH`, `--event-log-out PATH`, `--viewer-out PATH`.
@@ -234,7 +236,7 @@ python3 -m elevator_bus.viewer \
 
 ## Programmatic Python API
 
-The top-level `simulate(...)` entry point accepts a plain list of requests — `(time, id, source, dest)` tuples, dicts, or `Request` instances — with sensible defaults (`10` floors, `2` elevators, capacity `8`, `2t + n*t` dwell, `round_robin`, `stay`):
+The top-level `simulate(...)` entry point accepts a plain list of requests — `(time, id, source, dest)` tuples, dicts, or `Request` instances — with sensible defaults (floors sized to the highest floor requested, at least `10`, when `num_floors` is omitted; `2` elevators, capacity `8`, `2t + n*t` dwell, `round_robin`, `stay`):
 
 ```python
 from elevator_bus import (
@@ -565,7 +567,7 @@ Run the full test suite (requires `pytest>=8.0`):
 python3 -m pytest -q   # or: make test
 ```
 
-- **390 tests** covering engine state transitions, exact hand-calculated `2t + n*t` and `0t` timings, FIFO boarding / LIFO alighting, reverse-direction pickup chasing, `REPOSITIONING` preemption, validation edge cases, all dispatchers and idle policies, `SimulationSession` / `LiveFeedGenerator` parity, offline viewer payloads, and Studio HTTP/QA regression tests.
+- **393 tests** covering engine state transitions, exact hand-calculated `2t + n*t` and `0t` timings, FIFO boarding / LIFO alighting, reverse-direction pickup chasing, `REPOSITIONING` preemption, validation edge cases, all dispatchers and idle policies, `SimulationSession` / `LiveFeedGenerator` parity, offline viewer payloads, and Studio HTTP/QA regression tests.
 - **360-cell deterministic invariant fuzz matrix** (`tests/test_invariants_fuzz.py`): crosses all **5 dispatchers × 4 idle policies × 2 dwell modes (`0t`, `2t + n*t`) × 3 banking modes × 3 tight capacities (`1, 2, 4`)** with burst workloads, asserting universal invariants (zero missed deliveries, capacity compliance, direction consistency, FIFO/LIFO ordering, express floor constraints, `no-peeking` spy wrappers, `EventLog` JSON round-trip equality, and bit-for-bit repeat-run determinism), plus **20 causal prefix-invariance tests** verifying that future requests after tick `T` never alter any state or event at `<= T`.
 - **CI matrix** (`.github/workflows/ci.yml`): runs on **Python 3.11, 3.12, and 3.13**, executing a **zero-dependency stdlib smoke test** (`python -m elevator_bus examples/sample.csv --floors 60 --elevators 4`) before installing `pytest` and running the full suite.
 

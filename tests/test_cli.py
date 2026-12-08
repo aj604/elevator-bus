@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -547,6 +548,110 @@ def test_example_csvs_run_out_of_the_box(tmp_path: Path) -> None:
     assert "Passengers served: 30 | Rejected rows: 0" in proc_rush.stdout
     assert (rush_out / "positions.csv").is_file()
     assert (rush_out / "summary.txt").is_file()
+
+
+def test_csv_floors_are_inferred_when_flag_is_omitted(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from elevator_bus import EventLog
+
+    sample_csv = Path(__file__).resolve().parent.parent / "examples" / "sample.csv"
+
+    # The assignment's sample (floors up to 51) is fully served with no flags at all.
+    log_path = tmp_path / "bare.json"
+    assert cli_main([
+        str(sample_csv), "--output-dir", str(tmp_path / "bare"), "--event-log-out", str(log_path),
+    ]) == 0
+    captured = capsys.readouterr()
+    assert "Passengers served: 3 | Rejected rows: 0" in captured.out
+    assert "using 51 floors" in captured.err
+    assert EventLog.from_json(log_path.read_text(encoding="utf-8")).config.num_floors == 51
+
+    assert cli_main(["compare", str(sample_csv), "--output-dir", str(tmp_path / "cmp")]) == 0
+    captured = capsys.readouterr()
+    assert "n/a" not in captured.out
+    assert "using 51 floors" in captured.err
+
+    # An explicit --floors always wins: out-of-range rows are rejected, not accommodated.
+    assert cli_main([str(sample_csv), "--floors", "10", "--output-dir", str(tmp_path / "f10")]) == 0
+    captured = capsys.readouterr()
+    assert "Passengers served: 0 | Rejected rows: 3" in captured.out
+    assert captured.err == ""
+
+    # A typo'd floor above the inference ceiling is rejected instead of sizing the building.
+    typo_csv = tmp_path / "typo.csv"
+    typo_csv.write_text("time,id,source,dest\n0,a,1,5\n0,b,1,999999\n", encoding="utf-8")
+    typo_log = tmp_path / "typo.json"
+    assert cli_main([
+        str(typo_csv), "--output-dir", str(tmp_path / "typo"), "--event-log-out", str(typo_log),
+    ]) == 0
+    captured = capsys.readouterr()
+    assert "Passengers served: 1 | Rejected rows: 1" in captured.out
+    assert captured.err == ""
+    assert EventLog.from_json(typo_log.read_text(encoding="utf-8")).config.num_floors == 10
+
+
+def test_simulate_infers_floors_when_num_floors_is_omitted() -> None:
+    from elevator_bus import Request, simulate
+
+    # The assignment's sample rows, passed straight to the public function.
+    sample = [(0, "passenger1", 1, 51), (0, "passenger2", 1, 37), (10, "passenger3", 20, 1)]
+    log = simulate(sample)
+    assert log.config.num_floors == 51
+    assert not log.rejected
+
+    # An explicit num_floors always wins.
+    assert len(simulate(sample, num_floors=10).rejected) == 3
+
+    # Works for every accepted row shape and a one-shot iterator; floors above the
+    # inference ceiling are rejected rather than sizing the building.
+    mixed = iter([
+        {"time": 0, "id": "a", "source": 1, "dest": 40},
+        Request(0, "b", 2, 30),
+        (0, "c", 1, 999999),
+    ])
+    mixed_log = simulate(mixed)
+    assert mixed_log.config.num_floors == 40
+    assert [r.row_index for r in mixed_log.rejected] == [2]
+
+    # In-range workloads keep the 10-floor default.
+    assert simulate([(0, "p", 1, 5)]).config.num_floors == 10
+
+    # An iterator that reuses one mutable row object still yields distinct requests.
+    def reused_rows() -> Any:
+        row: dict[str, Any] = {}
+        for i in range(2):
+            row.update(time=i, id=str(i), source=1, dest=8 + i)
+            yield row
+
+    reused_log = simulate(reused_rows())
+    assert not reused_log.rejected
+    assert {e.passenger_id for e in reused_log.events} == {"0", "1"}
+
+
+def test_rejected_rows_do_not_size_the_building(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from elevator_bus import EventLog, simulate
+
+    # A row with one out-of-ceiling endpoint or source == dest never resizes the building.
+    assert simulate([(0, "ok", 1, 12), (0, "typo", 21, 999999)]).config.num_floors == 12
+    assert simulate([(0, "ok", 1, 12), (0, "same", 30, 30)]).config.num_floors == 12
+    assert simulate([(0, "ok", 1, 12), (0, "neg", -3, 40)]).config.num_floors == 12
+
+    # Under banking, a typo row must not push a valid trip out of every bank.
+    csv_path = tmp_path / "in.csv"
+    csv_path.write_text("time,id,source,dest\n0,valid,10,12\n0,typo,21,999999\n", encoding="utf-8")
+    log_path = tmp_path / "run.json"
+    assert cli_main([
+        str(csv_path), "--banking-mode", "equal_bands",
+        "--output-dir", str(tmp_path / "out"), "--event-log-out", str(log_path),
+    ]) == 0
+    out = capsys.readouterr().out
+    assert "Passengers served: 1 | Rejected rows: 1" in out
+    log = EventLog.from_json(log_path.read_text(encoding="utf-8"))
+    assert log.config.num_floors == 12
+    assert "source floor 21 out of range 1..12" in log.rejected[0].reason
 
 
 def test_clean_room_stdlib_isolated_cli_and_viewer_smoke(tmp_path: Path) -> None:

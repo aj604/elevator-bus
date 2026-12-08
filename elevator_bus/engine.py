@@ -128,6 +128,37 @@ def _parse_int(value: Any) -> int | None:
     return None
 
 
+# Ceiling on an inferred floor count, so one typo'd floor cannot silently build
+# (and simulate) an absurdly tall tower. Pass num_floors explicitly to exceed it.
+MAX_INFERRED_FLOORS = 200
+
+
+def infer_num_floors(requests: Iterable[Any], *, minimum: int) -> int:
+    """Highest floor any plausible request references, never below `minimum`.
+
+    Used only when the caller gives no floor count. A row sizes the building only
+    if both endpoints are distinct floors in `1..MAX_INFERRED_FLOORS`; any other
+    row is certain to be rejected, so it must not reshape the building (and its
+    banking) for the valid rows.
+    """
+    highest = minimum
+    for row in requests:
+        if isinstance(row, Request):
+            raw_src, raw_dest = row.source, row.dest
+        elif isinstance(row, Mapping):
+            raw_src, raw_dest = row.get("source"), row.get("dest")
+        elif isinstance(row, (tuple, list)) and len(row) == 4:
+            raw_src, raw_dest = row[2], row[3]
+        else:
+            continue
+        src, dest = _parse_int(raw_src), _parse_int(raw_dest)
+        if src is None or dest is None or src == dest:
+            continue
+        if 1 <= src <= MAX_INFERRED_FLOORS and 1 <= dest <= MAX_INFERRED_FLOORS:
+            highest = max(highest, src, dest)
+    return highest
+
+
 def _normalize_id(raw_id: Any) -> str:
     return str(raw_id).strip() if raw_id is not None else ""
 

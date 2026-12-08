@@ -19,7 +19,7 @@ smoke: ## Stdlib-only smoke run (same as CI)
 	test -s $(OUT)/smoke/summary.txt
 
 sample: ## Run examples/sample.csv with an offline 3D replay
-	$(PYTHON) -m elevator_bus examples/sample.csv --floors 60 --elevators 4 \
+	$(PYTHON) -m elevator_bus examples/sample.csv --floors 60 --elevators 4 --dispatcher cost_based \
 		--output-dir $(OUT)/sample --viewer-out $(OUT)/sample/replay.html
 
 compare: ## Compare all dispatchers on examples/morning_rush.csv
