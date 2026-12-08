@@ -124,28 +124,55 @@ def test_hostile_and_degenerate_csv_inputs(
     assert "n/a" in cmp_bad_out and "Rejected" in cmp_bad_out
 
     # 3. Missing-header CSVs (wrong header-only, headerless single row, partial headers with rows)
-    # emit clear rejected reasons and summary diagnostics without unhandled exceptions.
-    for name, body, expected_missing in (
-        ("wrong_hdr.csv", "foo,bar\n", "time, id, source, dest"),
-        ("no_hdr_1row.csv", "0,p1,1,4\n", "time, id, source, dest"),
-        ("partial_hdr.csv", "time,id,source\n0,p1,1\n", "dest"),
+    # emit clear rejected reasons and summary diagnostics across EventLog, JSON, viewer, and CLI
+    # with no leaked internal sentinel keys.
+    from elevator_bus.viewer import extract_viewer_payload
+
+    for name, body, expected_missing, expected_headers in (
+        ("wrong_hdr.csv", "foo,bar\n", "time, id, source, dest", ["foo", "bar"]),
+        ("no_hdr_1row.csv", "0,p1,1,4\n", "time, id, source, dest", ["0", "p1", "1", "4"]),
+        ("partial_hdr.csv", "time,id,source\n0,p1,1\n", "dest", ["time", "id", "source"]),
     ):
         p = tmp_path / name
         p.write_text(body, encoding="utf-8")
         rows = load_requests_csv(p)
+        assert rows[0] == {}
         log = simulate(rows, num_floors=10, num_elevators=2)
         summary = compute_summary(log)
         text = format_summary(summary)
         assert summary.total_passengers == 0
         assert summary.rejected_count >= 1
-        assert f"CSV missing required header(s): {expected_missing}" in summary.rejected[0].reason
+
+        # Normalized directly on EventLog.rejected (no sentinel dict leakage).
+        header_row = log.rejected[0]
+        assert header_row.row_index is None
+        assert header_row.raw == expected_headers
+        assert f"CSV missing required header(s): {expected_missing}" in header_row.reason
+        assert summary.rejected[0] == header_row
         assert f"[header] CSV missing required header(s): {expected_missing}" in text
-        assert EventLog.from_json(log.to_json()).ticks == log.ticks
+
+        # Clean JSON serialization and lossless round-trip summary/viewer diagnostics.
+        raw_json = log.to_json()
+        assert "_csv_header" not in raw_json
+        assert f"CSV missing required header(s): {expected_missing}" in raw_json
+        reloaded = EventLog.from_json(raw_json)
+        assert reloaded.to_dict() == log.to_dict()
+        assert reloaded.rejected[0].row_index is None
+        assert f"CSV missing required header(s): {expected_missing}" in reloaded.rejected[0].reason
+        assert format_summary(compute_summary(reloaded)) == text
+
+        viewer_html = render_viewer_html(log)
+        assert "_csv_header" not in viewer_html
+        viewer_rej0 = extract_viewer_payload(viewer_html)["event_log"]["rejected"][0]
+        assert viewer_rej0["row_index"] is None
+        assert viewer_rej0["raw"] == str(expected_headers)
+        assert f"CSV missing required header(s): {expected_missing}" in viewer_rej0["reason"]
 
         out_dir = tmp_path / f"out_{p.stem}"
         assert cli_main([str(p), "--output-dir", str(out_dir)]) == 0
         cli_out = capsys.readouterr().out
-        assert f"CSV missing required header(s): {expected_missing}" in cli_out
+        assert f"[header] CSV missing required header(s): {expected_missing}" in cli_out
+        assert "_csv_header" not in cli_out
 
     # 4. Corrupt CSV (non-UTF-8 or field exceeding csv.field_size_limit) fails cleanly (no traceback).
     import csv as _csv
@@ -174,6 +201,47 @@ def test_hostile_and_degenerate_csv_inputs(
     assert gap_summary.total_ticks > 2000
     assert EventLog.from_json(gap_log.to_json()).ticks == gap_log.ticks
     assert 'data-viewer-mode="single"' in render_viewer_html(gap_log)
+
+
+def test_valid_csv_with_extra_and_sentinel_named_columns(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from elevator_bus import EventLog, compute_summary, format_summary, simulate
+
+    csv_path = tmp_path / "extra_cols.csv"
+    csv_path.write_text(
+        " time , id , source , dest , _csv_header_error , _csv_headers \n"
+        "0,p1,1,4,benign,extra\n"
+        "-1,p2,1,4,benign,extra\n"
+        "-2,p3,1,4,,\n"
+        "0,p4,3,3,override_attempt,ignored,trailing_unnamed\n",
+        encoding="utf-8",
+    )
+
+    log = simulate(load_requests_csv(csv_path), num_floors=10, num_elevators=2)
+    summary = compute_summary(log)
+    expected_rejected = [
+        (1, "invalid time '-1'"),
+        (2, "invalid time '-2'"),
+        (3, "source equals dest (3)"),
+    ]
+    assert summary.total_passengers == 1
+    assert [(r.row_index, r.reason) for r in log.rejected] == expected_rejected
+    assert [(r.row_index, r.reason) for r in summary.rejected] == expected_rejected
+
+    formatted = format_summary(summary)
+    assert "[header]" not in formatted
+    assert "[row 1] invalid time '-1'" in formatted
+    assert "[row 2] invalid time '-2'" in formatted
+    assert "[row 3] source equals dest (3)" in formatted
+    assert format_summary(compute_summary(EventLog.from_json(log.to_json()))) == formatted
+
+    out_dir = tmp_path / "out_extra"
+    assert cli_main([str(csv_path), "--output-dir", str(out_dir)]) == 0
+    cli_out = capsys.readouterr().out
+    assert "Passengers served: 1 | Rejected rows: 3" in cli_out
+    assert "[row 1] invalid time '-1'" in cli_out
+    assert "[header]" not in cli_out
 
 
 def test_single_cli_workload_and_banking_flags(

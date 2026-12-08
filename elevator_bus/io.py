@@ -5,12 +5,17 @@ from __future__ import annotations
 import csv
 import io
 import math
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from elevator_bus.models import DoorState, EventLog, EventType, RejectedRow
+from elevator_bus.models import (
+    DoorState,
+    EventLog,
+    EventType,
+    RejectedRow,
+    _CsvHeaderDiagnostic,
+)
 
 REQUIRED_CSV_HEADERS: tuple[str, ...] = ("time", "id", "source", "dest")
 
@@ -37,15 +42,11 @@ def load_requests_csv(path: str | Path) -> list[dict[str, Any]]:
 
     missing = [col for col in REQUIRED_CSV_HEADERS if col not in headers]
     if missing:
-        diagnostic: dict[str, Any] = {
-            col: "" for col in REQUIRED_CSV_HEADERS if col in headers
-        }
-        diagnostic["_csv_header_error"] = (
+        reason = (
             f"CSV missing required header(s): {', '.join(missing)} "
             f"(required: {', '.join(REQUIRED_CSV_HEADERS)}; found: {', '.join(headers)})"
         )
-        diagnostic["_csv_headers"] = list(headers)
-        return [diagnostic, *rows]
+        return [_CsvHeaderDiagnostic(headers=headers, reason=reason), *rows]
     return rows
 
 
@@ -199,22 +200,11 @@ def compute_summary(event_log: EventLog) -> SummaryStats:
         for i in range(num_elevators)
     )
 
-    normalized_rejected = tuple(
-        RejectedRow(
-            raw=r.raw.get("_csv_headers", r.raw),
-            reason=str(r.raw["_csv_header_error"]),
-            row_index=None,
-        )
-        if isinstance(r.raw, Mapping) and "_csv_header_error" in r.raw
-        else r
-        for r in event_log.rejected
-    )
-
     return SummaryStats(
         dispatcher_name=event_log.dispatcher_name,
         idle_policy_name=event_log.idle_policy_name,
         total_passengers=len(totals),
-        rejected=normalized_rejected,
+        rejected=event_log.rejected,
         total_ticks=num_ticks,
         missed_pickups=missed_pickups,
         wait_time=_summarize_values(waits),

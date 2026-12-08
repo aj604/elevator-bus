@@ -380,11 +380,34 @@ class PassengerEvent:
         )
 
 
+class _CsvHeaderDiagnostic(dict[str, Any]):
+    """Internal sentinel row for CSVs missing required headers.
+
+    Subclasses `dict` with no keys so `engine._validate_requests` takes the
+    `Mapping` branch, hits `KeyError('time')` without claiming any passenger
+    `id`, and builds a `RejectedRow` that `__post_init__` normalizes.
+    """
+
+    __slots__ = ("headers", "reason")
+
+    def __init__(self, headers: tuple[str, ...] | list[str], reason: str) -> None:
+        super().__init__()
+        self.headers = tuple(headers)
+        self.reason = reason
+
+
 @dataclass(frozen=True, slots=True)
 class RejectedRow:
     raw: Any
     reason: str
     row_index: int | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.raw, _CsvHeaderDiagnostic):
+            diag = self.raw
+            object.__setattr__(self, "raw", list(diag.headers))
+            object.__setattr__(self, "reason", diag.reason)
+            object.__setattr__(self, "row_index", None)
 
     def to_dict(self) -> dict[str, Any]:
         return {
